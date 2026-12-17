@@ -21,7 +21,8 @@ Send prompts exactly as written, without correcting, translating or tidying them
 Prefer prompt_file, so the text is never retyped. If you must pass prompt inline, copy it exactly and compare the
 returned receipt. To restructure a track, write short `sections` such as "Intro - Sparse Rhodes"; leave them out to
 send the prompt untouched. Generation takes roughly 0.7 s per second of audio, so call generate, then wait.
-To extend a track, set continue_from; leave the prompt out to carry on in the same vein, or give a new one to evolve it.""")
+To extend a track, set continue_from; leave the prompt out to carry on in the same vein, or give a new one to evolve it.
+For anything over about 4 minutes use generate_long. It works in parts, saves each one as it goes and joins them.""")
 
 
 class Track(BaseModel):
@@ -47,6 +48,24 @@ class Track(BaseModel):
     score: Annotated[bool, Field(description="Plan an ABC score first; much slower")] = False
 
 
+class LongTrack(BaseModel):
+    """A track of any length, made in parts. Give prompt_file or prompt; leave both out to carry on with a named track."""
+    prompt_file: Annotated[str | None, Field(description="Preferred. Path to a UTF-8 text file, or to a track made here (reuses its embedded prompt)")] = None
+    prompt: Annotated[str | None, Field(description="Inline prompt, copied exactly")] = None
+    duration: Annotated[float, Field(ge=20, description="Approximate total length in seconds, including parts that already exist")]
+    name: Annotated[str | None, Field(description="Folder and file name. If it already holds parts, work carries on from the last one")] = None
+    part: Annotated[float, Field(ge=20, le=180, description="Approximate length of each part in seconds")] = 90
+    sections: Annotated[list[str], Field(description='Section tags for the whole track, spread evenly over its parts, e.g. "Intro - Sparse Rhodes"')] = []
+    placement: Annotated[Literal["caption_prefix", "lyric_skeleton", "structure_line"], Field(description="Where section tags go")] = "caption_prefix"
+    seed: Annotated[int | None, Field(ge=0, le=4294967295, description="Random when omitted. Change it to get a different continuation after deleting parts")] = None
+    format: Annotated[Literal["mp3", "flac", "wav"] | None, Field(description="Default mp3, or the format of existing parts")] = None
+    out_dir: Annotated[str | None, Field(description="Absolute folder that gets the <name> folder; default is the project's out/")] = None
+    bpm: Annotated[int | None, Field(ge=30, le=300, description="Set this when the prompt names a tempo; otherwise the model picks one")] = None
+    key: Annotated[str | None, Field(description='Set this when the prompt names a key, e.g. "F minor"')] = None
+    meter: Annotated[int | None, Field(ge=2, le=12, description="Beats per bar")] = None
+    rewrite: Annotated[bool | None, Field(description="true lets the model replace the prompt with its own description")] = None
+
+
 jobs = {}
 ids = itertools.count(1)
 changed = threading.Condition()
@@ -68,9 +87,12 @@ def worker():
         last = {}
         try:
             with child.stdin as pipe:
-                json.dump({"params": job["params"], "target": job["target"]}, pipe)
+                json.dump(job["work"], pipe)
             for line in child.stdout:
                 last = json.loads(line)
+                if "progress" in last:
+                    with changed:
+                        job["progress"] = last["progress"]
                 if "started" in last:
                     with changed:
                         if job["state"] == "waiting":
@@ -79,7 +101,9 @@ def worker():
             last = {"error": str(e)}
         child.wait()
         with changed:
-            if job["state"] != "cancelled":
+            if job["state"] == "stopping" and "result" not in last:
+                job.update(state="cancelled")
+            elif job["state"] != "cancelled":
                 if "result" in last:
                     job.update(state="done", result=last["result"])
                 else:
@@ -88,26 +112,42 @@ def worker():
 
 
 def view(job):
-    out = {"job": job["id"], "state": job["state"], "seed": job["params"]["seed"]}
-    if job["state"] == "running":
+    out = {"job": job["id"], "state": job["state"], "seed": job["seed"]}
+    if job["state"] in ("running", "stopping"):
         out["running_seconds"] = round(time.monotonic() - job["started"], 1)
-    return out | {k: job[k] for k in ("result", "error") if k in job}
+    return out | {k: job[k] for k in ("progress", "result", "error") if k in job}
+
+
+def given_prompt(track, optional):
+    given = (track.prompt_file is not None) + (track.prompt is not None)
+    if given > 1 or (given == 0 and not optional):
+        raise acelib.AceError("give exactly one of prompt_file or prompt")
+    return track.prompt if track.prompt_file is None else acelib.read_prompt(track.prompt_file)
 
 
 def prepare(track):
-    given = (track.prompt_file is not None) + (track.prompt is not None)
-    if given > 1 or (given == 0 and track.continue_from is None):
-        raise acelib.AceError("give exactly one of prompt_file or prompt")
-    prompt = track.prompt if track.prompt_file is None else acelib.read_prompt(track.prompt_file)
+    prompt = given_prompt(track, optional=track.continue_from is not None)
     params = acelib.plan(prompt, track.sections, track.placement, track.duration, track.seed, track.steps,
                          track.sampler, track.loop_depth, track.score, track.continue_from, track.continue_at,
                          track.rewrite, track.bpm, track.key, track.meter)
     target = (track.format, track.out_dir, track.name)
     acelib.target_path(params, *target)  # fail now, not after generating
-    return {"params": params, "target": target}
+    return {"seed": params["seed"], "work": {"params": params, "target": target}, "receipt": {
+        "codepoints": f"{params['codepoints']}/{acelib.LIMIT}", "prompt_receipt": acelib.prompt_receipt(params["prompt"])}}
 
 
-def submit(tracks):
+def prepare_long(track):
+    options = dict(prompt=given_prompt(track, optional=track.name is not None), total=track.duration, name=track.name,
+                   fmt=track.format, out_dir=track.out_dir, sections=track.sections, seed=track.seed, part=track.part,
+                   placement=track.placement, rewrite=track.rewrite, bpm=track.bpm, key=track.key, meter=track.meter)
+    planned = acelib.plan_long(**options)  # fail now, not after generating
+    options.update(seed=planned["seed"], name=planned["name"])
+    return {"seed": planned["seed"], "work": {"long": options}, "receipt": {
+        "folder": planned["folder"], "existing_parts": len(planned["parts"]), "parts_to_make": len(planned["plans"]),
+        "prompt_receipt": acelib.prompt_receipt(planned["prompt"])}}
+
+
+def submit(tracks, prepare=prepare):
     prepared = []
     for n, track in enumerate(tracks, 1):
         try:
@@ -119,9 +159,7 @@ def submit(tracks):
         for p in prepared:
             job = {"id": f"job-{next(ids)}", "state": "queued", **p}
             jobs[job["id"]] = job
-            out.append({"job": job["id"], "seed": p["params"]["seed"],
-                        "codepoints": f"{p['params']['codepoints']}/{acelib.LIMIT}",
-                        "prompt_receipt": acelib.prompt_receipt(p["params"]["prompt"])})
+            out.append({"job": job["id"], "seed": p["seed"], **p["receipt"]})
         changed.notify_all()
     return out
 
@@ -137,6 +175,16 @@ def pick(job_ids):
 def generate(track: Track) -> dict:
     """Queue one instrumental track and return its job id straight away. Follow with wait."""
     return submit([track])[0]
+
+
+@mcp.tool()
+def generate_long(track: LongTrack) -> dict:
+    """Queue a track of any length, made in parts that each continue the one before. Follow with wait.
+
+    Writes <name>/<name>_01, _02... as they finish, then <name>/<name>_full. Calling it again with the same name carries
+    on after a cancel or failure. To redo a part, the user deletes it and every later part first; then use a new seed.
+    """
+    return submit([track], prepare_long)[0]
 
 
 @mcp.tool()
@@ -167,7 +215,7 @@ async def wait(jobs: Annotated[list[str], Field(description="Job ids; empty mean
 
 @mcp.tool()
 def cancel(jobs: Annotated[list[str], Field(min_length=1)]) -> dict:
-    """Cancel jobs that have not started. A job that is already generating runs to the end."""
+    """Cancel jobs. A single track that is already generating runs to the end; a long track stops after its current part."""
     with changed:
         picked = pick(jobs)
         for job in picked:
@@ -175,6 +223,9 @@ def cancel(jobs: Annotated[list[str], Field(min_length=1)]) -> dict:
                 job["state"] = "cancelled"
             elif job["state"] == "waiting":
                 job["state"] = "cancelled"
+                job["child"].terminate()
+            elif job["state"] == "running" and "long" in job["work"]:
+                job["state"] = "stopping"
                 job["child"].terminate()
         changed.notify_all()
         return {"jobs": [view(j) for j in picked]}
@@ -207,7 +258,7 @@ def engine(action: Literal["status", "load", "unload", "stop"] = "status") -> di
     with changed:
         states = [j["state"] for j in jobs.values()]
     return {"engine": acelib.health() or "stopped", "gpu": acelib.gpu(),
-            "jobs": {s: states.count(s) for s in ("queued", "waiting", "running", *FINAL)}}
+            "jobs": {s: states.count(s) for s in ("queued", "waiting", "running", "stopping", *FINAL)}}
 
 
 if __name__ == "__main__":

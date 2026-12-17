@@ -150,3 +150,79 @@ class Render(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def fake_engine(asked, shortfall=0):
+    """Stands in for synthesize: every sample holds the number of its frame, so joins can be checked exactly."""
+    def synthesize(params, on_start=lambda: None, wait=True):
+        on_start()
+        asked.append(params)
+        codes = []
+        if "continued_from" in params:
+            payload = acelib.base64.b64decode(acelib.state_artifact(params["continued_from"])["payload"])
+            codes = list(struct.unpack(f"<{len(payload) // acelib.FRAME_BYTES}i", payload[:len(payload) // 129]))
+        first = codes[-1] + 1 if codes else 0
+        codes += range(first, first + int(params["duration"] * acelib.FPS) - shortfall)
+        payload = struct.pack(f"<{len(codes)}i", *codes) + b"".join(struct.pack("<f", c) * 128 for c in codes)
+        wav = acelib._wav(b"".join(struct.pack("<hh", c, c) * 1920 for c in codes))
+        return wav, "test", {"artifacts": [{"id": "ace_music.state", "payload": acelib.base64.b64encode(payload).decode(),
+                                            "meta": {"frames": str(len(codes)), "plan": "p"}}]}
+    return synthesize
+
+
+class Long(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.out, self.asked = folder.name, []
+        for name, value in (("STATES", pathlib.Path(folder.name, "state")), ("synthesize", fake_engine(self.asked))):
+            patch = unittest.mock.patch.object(acelib, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def make(self, total, prompt="p", **kw):
+        return acelib.render_long(prompt, total, name="x", out_dir=self.out, part=30, **{"fmt": "flac", **kw})
+
+    def frames(self, path):
+        data = pcm(path)
+        return [struct.unpack_from("<h", data, i)[0] for i in range(0, len(data), acelib.WAV_FRAME)]
+
+    def test_joins_are_exact_and_only_the_last_part_ends(self):
+        result = self.make(200, sections=["Intro", "Main", "Outro"])
+        self.assertAlmostEqual(result["audio_seconds"], 200, delta=1)  # the total is approximate
+        self.assertEqual(self.frames(result["path"]), list(range(round(result["audio_seconds"] * acelib.FPS))))
+        self.assertEqual(["plan_duration" in p for p in self.asked], [True] * (len(self.asked) - 1) + [False])
+        self.assertLessEqual(max(p["continued_from"]["frames"] for p in self.asked[1:]), acelib.CONTEXT)
+        self.assertEqual((self.asked[0]["sections"], self.asked[-1]["sections"]), (["Intro"], ["Outro"]))
+        with self.assertRaisesRegex(acelib.AceError, "joined from parts"):
+            acelib.resumable(result["path"])
+
+    def test_stop_resume_and_redo(self):
+        with self.assertRaisesRegex(acelib.AceError, "stopped after part 2"):
+            self.make(120, stopped=lambda: len(self.asked) == 2)
+        result = self.make(120, prompt=None, fmt=None)
+        self.assertEqual(len(self.asked), 4)
+        self.assertEqual(self.frames(result["path"]), list(range(120 * acelib.FPS)))
+        with self.assertRaisesRegex(acelib.AceError, "ending"):
+            self.make(300)
+        folder = pathlib.Path(self.out, "x")
+        (folder / "x_03.flac").unlink()
+        with self.assertRaisesRegex(acelib.AceError, "part 03 is missing"):
+            self.make(300)
+        (folder / "x_04.flac").unlink()
+        result = self.make(180, seed=5)
+        self.assertEqual(pathlib.Path(result["path"]).name, "x_full-2.flac")
+        self.assertEqual(self.frames(result["path"]), list(range(180 * acelib.FPS)))
+
+    def test_a_part_from_another_take_is_refused(self):
+        self.make(90)
+        folder = pathlib.Path(self.out, "x")
+        (folder / "x_02.flac").write_bytes((folder / "x_03.flac").read_bytes())
+        with self.assertRaisesRegex(acelib.AceError, "does not follow"):
+            acelib.long_parts(folder, "x")
+
+    def test_rebuilt_engine_is_still_recognised(self):
+        with unittest.mock.patch.object(acelib.os, "readlink", return_value=f"{acelib.ROOT}/bin/audiocpp_server (deleted)"), \
+                unittest.mock.patch.object(acelib, "PID_FILE", pathlib.Path(self.out, "pid")):
+            acelib.PID_FILE.write_text("123")
+            self.assertEqual(acelib._pid(), 123)

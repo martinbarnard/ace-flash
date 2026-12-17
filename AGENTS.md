@@ -23,6 +23,12 @@ which drives a patched audio.cpp server. Read `README.md` first for behaviour an
   requires it.
 - Don't commit weights, binaries, tracks or saved state; `.gitignore` covers them.
 
+## Long tracks
+
+`render_long` in `acelib.py` saves two states per part: the part itself, and the last 120 seconds including a 2-second
+tail that is not in the part's audio. The next part renders that tail again, so each join falls in audio both parts agree
+on. Keep the two in step if you change `OVERLAP` or `CONTEXT`.
+
 ## Changing the engine
 
 The patched source is in `engine/src` after a build. Edit it there, rebuild with `engine/build.sh`, then save the change:

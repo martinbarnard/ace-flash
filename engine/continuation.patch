@@ -1,11 +1,17 @@
 diff --git a/model_specs/ace_music.json b/model_specs/ace_music.json
-index f464016..6ad9e37 100644
+index f464016..bd218a1 100644
 --- a/model_specs/ace_music.json
 +++ b/model_specs/ace_music.json
-@@ -82,6 +82,30 @@
+@@ -82,6 +82,36 @@
          "max": 3,
          "default": 2,
          "required": false
++      },
++      {
++        "name": "plan_duration",
++        "type": "float",
++        "description": "Length in seconds to plan for, when generating only part of a longer piece.",
++        "required": false
 +      },
 +      {
 +        "name": "plan_caption",
@@ -34,7 +40,7 @@ index f464016..6ad9e37 100644
      ],
      "session": [
 diff --git a/src/models/ace_music/session.cpp b/src/models/ace_music/session.cpp
-index 19211b4..5dd7895 100644
+index 19211b4..ad787be 100644
 --- a/src/models/ace_music/session.cpp
 +++ b/src/models/ace_music/session.cpp
 @@ -15,6 +15,7 @@
@@ -169,7 +175,7 @@ index 19211b4..5dd7895 100644
              state.population_size = assets_->language_model.vocab_size;
              state.token_index_offset = offset;
              const auto selected = sampling::HfSampler().sample(scores, {}, options, scratch_, random,
-@@ -212,6 +304,22 @@ private:
+@@ -212,6 +304,28 @@ private:
              runtime::find_option(request.options, {"generate_score"}).value_or("false"), "generate_score");
          if (duration > 600 || duration < .08 || steps < 1)
              throw runtime::InvalidRequestError("ACE Music duration_sec must be 0.08–600 and num_inference_steps must be positive");
@@ -189,10 +195,16 @@ index 19211b4..5dd7895 100644
 +                code += music_first_;
 +            planned = std::round(static_cast<float>(kept + maximum) / 25.0F);
 +        }
++        // A part of something longer: plan past its end, so the model does not write an ending there.
++        if (const auto longer = runtime::parse_positive_finite_float_option(request.options, {"plan_duration"})) {
++            if (*longer < planned || *longer > 600)
++                throw runtime::InvalidRequestError("ACE Music plan_duration must cover the music generated and be at most 600");
++            planned = std::round(*longer);
++        }
          auto lyrics = runtime::find_option(request.options, {"lyrics"}).value_or("");
          if (lyrics.empty())
              lyrics = "[Instrumental]";
-@@ -221,10 +329,54 @@ private:
+@@ -221,10 +335,54 @@ private:
          const auto chat = "<|im_start|>system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:<|im_end|>\n"
              "<|im_start|>user\n" + user + "\n\n# Reference\nnone\nuse_abc: " + (score ? "true" : "false") +
              "<|im_end|>\n<|im_start|>assistant\n";
@@ -249,7 +261,7 @@ index 19211b4..5dd7895 100644
              const auto tokens = sample_stage(chat + plan, "plan", seed, depth, 1024);
              plan += assets_->lm_tokenizer->decode(tokens);
              const auto end = plan.find("</think>");
-@@ -241,10 +393,9 @@ private:
+@@ -241,10 +399,9 @@ private:
                  plan = plan.substr(0, cut) + "duration: " + duration_text + "\n";
                  continue;
              }
@@ -263,7 +275,7 @@ index 19211b4..5dd7895 100644
              break;
          }
          if (metadata.empty())
-@@ -253,7 +404,7 @@ private:
+@@ -253,7 +410,7 @@ private:
              const auto found = metadata.find(key);
              return found == metadata.end() || found->second.empty() || found->second == "unknown" ? "N/A" : found->second;
          };
@@ -272,7 +284,7 @@ index 19211b4..5dd7895 100644
          auto language = runtime::find_option(request.options, {"language"}).value_or("auto");
          if (language == "auto")
              language = field("language");
-@@ -261,7 +412,7 @@ private:
+@@ -261,7 +418,7 @@ private:
          const auto prompt = "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\n" +
              caption + "\n\n# Metas\n- bpm: " + field("bpm") + "\n- timesignature: " + field("timesignature") +
              "\n- keyscale: " + field("keyscale") + "\n- duration: " +
@@ -281,7 +293,7 @@ index 19211b4..5dd7895 100644
          const auto lyric = "# Languages\n" + language + "\n\n# Lyric\n" + lyrics + "<|endoftext|>\n";
          auto prefix = chat + plan;
          if (score) {
-@@ -273,7 +424,6 @@ private:
+@@ -273,7 +430,6 @@ private:
              prefix += "\n<abc>\n" + abc.substr(0, end + 6);
          }
          prefix += "\n\n";
@@ -289,7 +301,7 @@ index 19211b4..5dd7895 100644
          std::vector<int32_t> codes;
          const auto text = encoders_->encode(prompt, lyric);
          runtime::TaskResult result;
-@@ -297,6 +447,20 @@ private:
+@@ -297,6 +453,20 @@ private:
                  stream_event_sink()(event);
              }
          };
@@ -310,7 +322,7 @@ index 19211b4..5dd7895 100644
          sample_stage(prefix, "music", uint64_t(seed) + 1, depth, maximum, [&](int32_t id, bool final) {
              if (id >= music_first_ && id <= music_last_)
                  codes.push_back(id - music_first_);
-@@ -345,7 +509,16 @@ private:
+@@ -345,7 +515,16 @@ private:
              committed = stable_end * 1920;
              retained.resize(static_cast<size_t>(start * 128));
              retained.insert(retained.end(), latent.begin(), latent.end());

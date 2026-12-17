@@ -4,6 +4,7 @@
   ace gen prompt.txt -d 120 --bpm 114              one track
   ace gen -t "Slow dub techno, tape hiss" -n 3     three takes of an inline prompt
   ace continue track.mp3 --at 110 -d 60            one longer track: 0:00-1:50 kept, then 60 s new
+  ace long prompt.txt -d 30m --name harbour        a long track, made in parts
   ace info track.mp3                               prompt, seed, settings and plan
   ace up | status | unload | down                  load the model, check, free the GPU, stop
 
@@ -12,14 +13,23 @@ Powered by ACE Music: https://acemusic.ai
 import argparse
 import json
 import pathlib
+import re
 import sys
 
 import acelib
 
 
+def seconds(text):
+    """90, 90s, 30m or 1h30m."""
+    m = re.fullmatch(r"(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s?)?", text)
+    if not text or not m:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a length such as 90, 30m or 1h30m")
+    return sum(float(v or 0) * unit for v, unit in zip(m.groups(), (3600, 60, 1)))
+
+
 def generation_options(p, duration_help):
     p.add_argument("-t", "--text", help="prompt given inline instead of as a file")
-    p.add_argument("-d", "--duration", type=float, default=60, help=duration_help)
+    p.add_argument("-d", "--duration", type=seconds, default=60.0, help=duration_help)
     p.add_argument("-s", "--section", action="append", default=[], metavar="TAG", help='e.g. "Intro - Sparse Rhodes"; repeatable')
     p.add_argument("--bpm", type=int)
     p.add_argument("--key", help='e.g. "F minor"')
@@ -57,6 +67,25 @@ def generate(a, track=None, at=None):
         if "joined_at" in r and not a.json:
             print(f"  whole track: 0:00-{clock(r['joined_at'])} from {pathlib.Path(track).name}, "
                   f"then new to {clock(r['audio_seconds'])}", flush=True)
+
+
+def generate_long(a):
+    if a.text is not None and a.prompt is not None:
+        raise acelib.AceError("give a prompt file or --text, not both")
+    if a.takes != 1 or a.dry_run:
+        raise acelib.AceError("--takes and --dry-run do not work with long")
+
+    def report(r):
+        print(json.dumps(r, ensure_ascii=False) if a.json else
+              f"[{r['part']}/{r['parts']}] {r['path']}  (now {clock(r['total_seconds'])}, took {r['took_seconds']:.0f} s)"
+              + ("  the model ended this part early" if r["ended_early"] else ""), flush=True)
+
+    prompt = a.text if a.text is not None else acelib.read_prompt(a.prompt) if a.prompt else None
+    r = acelib.render_long(prompt, a.duration, report, name=a.name, fmt=a.format, out_dir=a.out_dir,
+                           sections=a.section, seed=a.seed, part=a.part, placement=a.placement, steps=a.steps, sampler=a.sampler, loop_depth=a.loop_depth,
+                           rewrite=a.rewrite, bpm=a.bpm, key=a.key, meter=a.meter)
+    print(json.dumps(r, ensure_ascii=False) if a.json else
+          f"{r['path']}  ({clock(r['audio_seconds'])} in {r['parts']} parts)", flush=True)
 
 
 def clock(seconds):
@@ -97,6 +126,11 @@ def main():
     c.add_argument("prompt", nargs="?", help="new prompt file; the track's own prompt when omitted")
     c.add_argument("--at", type=float, help="second to carry on from, dropping the rest (default: the end, or just before a fade-out)")
     generation_options(c, "seconds to add (default 60)")
+    c = sub.add_parser("long", help="make a track of any length in parts, or carry on with one (--name)")
+    c.add_argument("prompt", nargs="?", help="prompt file; may be left out when carrying on")
+    generation_options(c, "approximate total, such as 30m or 1h30m")
+    c.add_argument("--part", type=seconds, default=90.0, help="approximate length of each part (default 90)")
+    c.set_defaults(format=None, duration=600.0)
     c = sub.add_parser("info", help="show what a track was made from")
     c.add_argument("track")
     c.add_argument("--json", action="store_true")
@@ -109,6 +143,8 @@ def main():
         generate(a)
     elif a.command == "continue":
         generate(a, a.track, a.at)
+    elif a.command == "long":
+        generate_long(a)
     elif a.command == "info":
         info(a.track, a.json)
     else:

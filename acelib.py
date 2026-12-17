@@ -8,6 +8,7 @@ import contextlib
 import fcntl
 import hashlib
 import http.client
+import io
 import json
 import math
 import os
@@ -23,6 +24,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+import wave
 
 ROOT = pathlib.Path(__file__).resolve().parent
 CONFIG = json.loads((ROOT / "server.json").read_text())
@@ -38,6 +40,10 @@ PLAN_LIMIT = 2048  # characters, the official limit for a given plan description
 PLACEMENTS = ("caption_prefix", "lyric_skeleton", "structure_line")
 FPS = 25  # music frames per second
 FRAME_BYTES = 4 + 128 * 4  # one int32 music code, then 128 float32 latents
+WAV_HEADER, WAV_FRAME = 44, 48000 // FPS * 4  # bytes; 48 kHz 16-bit stereo
+CONTEXT = 120 * FPS  # frames the model rereads when continuing
+OVERLAP = 2 * FPS  # frames at the end of a part that the next part renders again, so the join falls in settled audio
+HEADROOM = 60  # seconds a part plans past its end, so only the last part winds down
 FORMATS = ("mp3", "flac", "wav")
 ATTRIBUTION = "Made with ACE Music v1 Flash - https://acemusic.ai"
 
@@ -167,6 +173,9 @@ def resumable(track):
     """(embedded record, state metadata) of a track that can be continued."""
     source = read_params(track)
     key = source.get("state")
+    if "parts" in source:
+        raise AceError(f"{track} was joined from parts; make it longer with a long track of the same name, "
+                       "or continue one of its parts")
     if not has_state(source):
         raise AceError(f"{track} has no saved state, so it cannot be continued; regenerate it from its seed first")
     return source, json.loads((STATES / f"{key}.json").read_text())
@@ -189,20 +198,36 @@ def before_fade(track):
     return end
 
 
-def save_state(result):
-    """Keep the engine's state for a finished track; returns its key, or None from an unpatched engine."""
+def cut_state(payload, meta, first, last):
+    """Frames first to last of a state: the codes, then the latents."""
+    total = meta["frames"]
+    return (payload[first * 4:last * 4] + payload[(total + first * 128) * 4:(total + last * 128) * 4],
+            {**meta, "frames": last - first})
+
+
+def write_state(payload, meta):
+    key = uuid.uuid4().hex
+    STATES.mkdir(exist_ok=True)
+    (STATES / f"{key}.bin").write_bytes(payload)
+    (STATES / f"{key}.json").write_text(json.dumps(meta))
+    return key
+
+
+def engine_state(result):
+    """(payload, metadata) of the state the engine returned, or None from an unpatched engine."""
     for artifact in result.get("artifacts", ()):
         if artifact["id"] == "ace_music.state":
             payload, meta = base64.b64decode(artifact["payload"]), dict(artifact["meta"])
             frames = int(meta["frames"])
             if len(payload) != frames * FRAME_BYTES:
                 raise AceError("the engine returned a malformed state")
-            key = uuid.uuid4().hex
-            STATES.mkdir(exist_ok=True)
-            (STATES / f"{key}.bin").write_bytes(payload)
-            (STATES / f"{key}.json").write_text(json.dumps({**meta, "frames": frames}))
-            return key
+            return payload, {**meta, "frames": frames}
     return None
+
+
+def save_state(result):
+    state = engine_state(result)
+    return write_state(*state) if state else None
 
 
 def state_artifact(source):
@@ -213,10 +238,9 @@ def state_artifact(source):
         payload = base.with_suffix(".bin").read_bytes()
     except FileNotFoundError:
         raise AceError("the saved state for this track has been deleted") from None
-    total, keep = meta["frames"], source["frames"]
-    payload = payload[:keep * 4] + payload[total * 4:total * 4 + keep * 512]
+    payload, meta = cut_state(payload, meta, 0, source["frames"])
     return {"id": "ace_music.state", "kind": "custom", "payload": base64.b64encode(payload).decode(),
-            "meta": {**meta, "frames": str(keep)}}
+            "meta": {**meta, "frames": str(meta["frames"])}}
 
 
 # --- engine ------------------------------------------------------------------
@@ -254,7 +278,7 @@ def _pid():
     """PID of our engine, checked so a recycled PID is never signalled."""
     try:
         pid = int(PID_FILE.read_text())
-        exe = pathlib.Path(os.readlink(f"/proc/{pid}/exe"))
+        exe = pathlib.Path(os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)"))  # rebuilt while running
     except (OSError, ValueError):
         return None
     return pid if exe == ROOT / "bin" / "audiocpp_server" else None
@@ -320,6 +344,8 @@ def synthesize(params, on_start=lambda: None, wait=True):
         options.update(lyrics=params["lyrics"], language="zxx")
     if not params["rewrite"]:
         options["plan_caption"] = params["prompt"]
+    if "plan_duration" in params:
+        options["plan_duration"] = params["plan_duration"]
     for option, name in (("bpm", "bpm"), ("keyscale", "key"), ("timesignature", "meter")):
         if params[name] is not None:
             options[option] = str(params[name])
@@ -373,8 +399,11 @@ def _publish(tmp, target):
     raise AceError(f"too many files named like {target}")
 
 
-def encode(wav, record, fmt, target):
-    """Write wav bytes to target as fmt with the record embedded; returns the final path."""
+def encode(audio, record, fmt, target):
+    """Write audio to target as fmt with the record embedded; returns the final path.
+
+    audio is wav bytes, or a list of lossless files to join.
+    """
     packed = json.dumps(record)  # ASCII-escaped, so it survives any tag encoding
     tags = {"title": record["title"], "copyright": ATTRIBUTION}
     if fmt == "wav":  # RIFF INFO has no custom fields
@@ -387,17 +416,27 @@ def encode(wav, record, fmt, target):
                  ["-c:a", "libmp3lame", "-b:a", "320k", "-compression_level", "0", "-id3v2_version", "4"])
     fd, tmp = tempfile.mkstemp(prefix=".ace-", suffix=f".{fmt}", dir=target.parent)
     os.close(fd)
+    listing = None
     try:
-        cmd = ["ffmpeg", "-hide_banner", "-v", "error", "-y", "-f", "wav", "-i", "pipe:0", "-map_metadata", "-1", *codec]
+        if isinstance(audio, bytes):
+            source = ["-f", "wav", "-i", "pipe:0"]
+        else:
+            fd, listing = tempfile.mkstemp(prefix=".join-", dir=STATES)  # names in it are relative to its folder
+            with open(fd, "w") as f:
+                f.writelines(f"file {path.name}\n" for path in audio)
+            source, audio = ["-f", "concat", "-i", listing], None
+        cmd = ["ffmpeg", "-hide_banner", "-v", "error", "-y", *source, "-map_metadata", "-1", *codec]
         for key, value in tags.items():
             cmd += ["-metadata", f"{key}={value}"]
-        done = subprocess.run([*cmd, tmp], input=wav, capture_output=True)
+        done = subprocess.run([*cmd, tmp], input=audio or b"", capture_output=True)
         if done.returncode:
             raise AceError(f"ffmpeg failed: {done.stderr.decode(errors='replace')[-600:]}")
         os.chmod(tmp, 0o644)
         return _publish(tmp, target)
     finally:
         os.unlink(tmp)
+        if listing:
+            os.unlink(listing)
 
 
 def read_params(path):
@@ -460,6 +499,143 @@ def render(params, fmt="mp3", out_dir=None, name=None, on_start=lambda: None):
             "audio_seconds": round((len(wav) - 44) / (48000 * 4), 2), "took_seconds": round(time.monotonic() - began, 1)}
 
 
+# --- long tracks -------------------------------------------------------------
+
+def long_parts(folder, name):
+    """Records of the parts already in a long track's folder, in order, each with its path."""
+    found = {}
+    for path in pathlib.Path(folder).glob("*"):
+        m = re.fullmatch(re.escape(name) + r"_(\d{2,})", path.stem)
+        if m and path.suffix.lstrip(".") in FORMATS:
+            if int(m[1]) in found:
+                raise AceError(f"two files claim to be part {m[1]} in {folder}")
+            found[int(m[1])] = path
+    parts, previous = [], None
+    for n in range(1, len(found) + 1):
+        if n not in found:
+            raise AceError(f"part {n:02d} is missing in {folder}; delete every part after it to carry on from there")
+        record = read_params(found[n])
+        link = record.get("long")
+        if not link or link["after"] != previous or not has_state(record) or not (STATES / f"{record['state']}.flac").is_file():
+            raise AceError(f"{found[n].name} does not follow the part before it, or its saved state is gone; "
+                           "delete it and every later part to carry on from there")
+        parts.append({**record, "path": str(found[n])})
+        previous = record["state"]
+    return parts
+
+
+def long_sections(sections, n, count):
+    """The section tags that fall in part n (from 0) of count."""
+    if not sections:
+        return []
+    first = n * len(sections) // count
+    return sections[first:max(first + 1, (n + 1) * len(sections) // count)]
+
+
+def plan_long(prompt, total, name=None, fmt=None, out_dir=None, sections=(), seed=None, part=90.0, **settings):
+    """Validate a long track up front and work out the parts still to make.
+
+    If the folder already holds parts of this name, the plan carries on from the last one.
+    """
+    if not (math.isfinite(part) and 20 <= part <= 180):
+        raise AceError("part length must be 20-180 seconds")
+    if not (math.isfinite(total) and total >= 20):
+        raise AceError("a long track must be at least 20 seconds")
+    parent = pathlib.Path(out_dir).expanduser() if out_dir else OUT
+    parts = long_parts(parent / name, name) if name and "/" not in name else []
+    if parts:
+        last = parts[-1]
+        if last["long"]["next"] is None:
+            raise AceError(f"this track already has its ending; delete {pathlib.Path(last['path']).name} to carry on from before it")
+        prompt = last["prompt"] if prompt is None else prompt
+        seed = last["long"]["seed"] if seed is None else seed
+        fmt = fmt or pathlib.Path(last["path"]).suffix.lstrip(".")
+    fmt = fmt or "mp3"
+    if fmt == "wav" and total > 6 * 3600:
+        raise AceError("WAV files cannot hold more than 6 hours; use flac")
+    if prompt is None:
+        raise AceError("a prompt is required")
+    seed = plan(prompt, seed=seed, **settings)["seed"]
+    name = target_path({"prompt": prompt, "seed": seed}, fmt, out_dir, name).stem
+    folder = parent / name
+    done = sum(p["long"]["frames"] for p in parts)
+    missing = total * FPS - done
+    if missing < 10 * FPS:
+        raise AceError(f"the parts already last {done / FPS:.0f} s; ask for a longer total")
+    count = len(parts) + max(1, round(missing / FPS / part))
+    length = missing / FPS / (count - len(parts))
+    # Check every part's prompt now, not an hour in.
+    plans = [plan(prompt, long_sections(list(sections), n, count), duration=length, seed=(seed + 1000 * n) % 2**32, **settings)
+             for n in range(len(parts), count)]
+    return {"prompt": prompt, "name": name, "folder": str(folder), "fmt": fmt, "seed": seed, "parts": parts, "plans": plans,
+            "count": count}
+
+
+def render_long(prompt, total, report=lambda part: None, on_start=lambda: None, stopped=lambda: False, **options):
+    """Generate a track of about total seconds in parts, each continuing the one before. Options are plan_long's.
+
+    Writes <name>/<name>_01, _02... and then <name>_full. stopped() is asked before each part; finished parts are kept.
+    """
+    job = plan_long(prompt, total, **options)
+    prompt, name, folder, fmt, seed = job["prompt"], job["name"], pathlib.Path(job["folder"]), job["fmt"], job["seed"]
+    parts, count = job["parts"], job["count"]
+    done = sum(p["long"]["frames"] for p in parts)
+    for n, params in enumerate(job["plans"], len(parts) + 1):
+        if stopped():
+            raise AceError(f"stopped after part {n - 1}; run it again with the same name to carry on")
+        began, final, before = time.monotonic(), n == count, parts[-1] if parts else None
+        skip = 0
+        params["duration"] = round(params["duration"] + (0 if final else OVERLAP / FPS) - (OVERLAP / FPS if before else 0), 2)
+        if before:
+            context = before["long"]["context"]
+            skip = context - OVERLAP
+            params["continued_from"] = {"title": before["title"], "state": before["long"]["next"], "frames": context}
+        if not final:
+            params["plan_duration"] = round((before["long"]["context"] / FPS if before else 0) + params["duration"] + HEADROOM)
+        wav, version, result = synthesize(params, on_start)
+        state = engine_state(result)
+        if state is None:
+            raise AceError("long tracks need the patched engine; see engine/build.sh")
+        payload, meta = state
+        end = meta["frames"]
+        stop = end if final else end - OVERLAP
+        if stop - skip < 5 * FPS:
+            raise AceError(f"the model stopped right at the start of part {n}; run again with another --seed to carry on")
+        following = None
+        if not final:
+            following = write_state(*cut_state(payload, meta, max(0, end - CONTEXT), end))
+        key = write_state(*cut_state(payload, meta, skip, stop))
+        target = target_path(params, fmt, str(folder), f"{name}_{n:02d}")
+        record = {**params, "title": target.stem, "engine": f"audio.cpp {version}", "model": _model_info(),
+                  "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "attribution": ATTRIBUTION, "state": key, "plan": meta["plan"],
+                  "long": {"after": before["state"] if before else None, "next": following, "context": min(end, CONTEXT),
+                           "frames": stop - skip, "seed": seed}}
+        audio = _wav(wav[WAV_HEADER + skip * WAV_FRAME:WAV_HEADER + stop * WAV_FRAME])
+        encode(audio, record, "flac", STATES / f"{key}.flac")  # kept lossless for the full version
+        path = encode(audio, record, fmt, target)
+        parts.append({**record, "path": str(path)})
+        done += stop - skip
+        report({"part": n, "parts": count, "path": str(path), "audio_seconds": round((stop - skip) / FPS, 2),
+                "total_seconds": round(done / FPS, 2), "ended_early": end - skip < (params["duration"] - 1) * FPS + (OVERLAP if before else 0),
+                "took_seconds": round(time.monotonic() - began, 1)})
+    target = next(p for p in _names(folder / f"{name}_full.{fmt}") if not p.exists())
+    settings = {k: options[k] for k in ("placement", "steps", "sampler", "loop_depth", "rewrite", "bpm", "key", "meter") if k in options}
+    record = {**plan(prompt, seed=seed, **settings), "sections": list(options.get("sections") or ()), "duration": round(done / FPS, 2), "title": target.stem,
+              "model": _model_info(), "attribution": ATTRIBUTION, "state": None, "parts": [p["title"] for p in parts]}
+    path = encode([STATES / f"{p['state']}.flac" for p in parts], record, fmt, target)
+    return {"path": str(path), "parts": len(parts), "audio_seconds": round(done / FPS, 2), "seed": seed}
+
+
+def _wav(pcm):
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(48000)
+        w.writeframes(pcm)
+    return buffer.getvalue()
+
+
 def prompt_receipt(prompt):
     """Lets a caller check that a prompt arrived unchanged."""
     return {"characters": len(prompt), "sha256": hashlib.sha256(prompt.encode()).hexdigest(), "ends_with": prompt[-24:]}
@@ -467,8 +643,22 @@ def prompt_receipt(prompt):
 
 if __name__ == "__main__":  # one queued job for mcp_server.py: JSON on stdin, JSON lines on stdout
     job = json.load(sys.stdin)
+    stop_asked = []
+
+    def started():
+        if "long" in job:  # from here a cancel lets the current part finish
+            signal.signal(signal.SIGTERM, lambda *_: stop_asked.append(True))
+        print('{"started": true}', flush=True)
+
+    def progress(part):
+        with contextlib.suppress(BrokenPipeError):
+            print(json.dumps({"progress": part}), flush=True)
+
     try:
-        done = {"result": render(job["params"], *job["target"], on_start=lambda: print('{"started": true}', flush=True))}
+        if "long" in job:
+            done = {"result": render_long(**job["long"], report=progress, on_start=started, stopped=lambda: bool(stop_asked))}
+        else:
+            done = {"result": render(job["params"], *job["target"], on_start=started)}
     except Exception as e:
         done = {"error": str(e) or repr(e)}
     with contextlib.suppress(BrokenPipeError):  # the session that asked may be gone; the track is saved anyway

@@ -6,6 +6,7 @@ from Claude Code (MCP).
 - **Uses your prompt as written.** The model normally replaces it with a description of its own, which can land in
   another genre.
 - **Continues a track** from any second and writes one longer file.
+- **Makes tracks of any length** in parts, each carrying on from the last, and joins them.
 - **Repeatable.** Every file carries its prompt, seed and settings.
 - **MP3** at 320 kbps by default, or lossless FLAC or WAV.
 
@@ -52,14 +53,32 @@ If CUDA 12.8 is not in `/usr/local/cuda-12.8`, set `CUDA_HOME` when building.
     ace gen example.txt -d 120 -s "Intro - Sparse Rhodes" -s "Outro - Tape Fade"
     ace gen out/some-track.mp3 --seed 8                # reuse the prompt inside a track
     ace continue out/some-track.mp3 --at 50 -d 60      # keep 0:00-0:50, then add 60 s
+    ace long example.txt -d 30m --name dub             # about 30 minutes, made in parts
     ace info out/some-track.mp3                        # prompt, seed, settings and plan
     ace up | status | unload | down                    # control the engine
 
 Tracks go to the `out/` folder of this project unless you pass `-o`. The engine starts when needed, listens only on
 127.0.0.1:8077, and frees the GPU after 5 idle minutes (`idle_unload_ms` in `server.json`).
 
-MCP tools: `generate`, `generate_batch`, `wait`, `cancel`, `inspect`, `engine`. A track that has started generating
-finishes even if the session closes.
+MCP tools: `generate`, `generate_long`, `generate_batch`, `wait`, `cancel`, `inspect`, `engine`. A track that has started
+generating finishes even if the session closes, and that includes every part of a long one; `ace down` stops it.
+
+## Long tracks
+
+`ace long` makes a track in parts of about 90 seconds (`--part`), then joins them:
+
+    out/dub/dub_01.mp3, dub_02.mp3, ...    saved as they finish
+    out/dub/dub_full.mp3                   the whole track
+
+- **Each part continues the one before.** The model hears up to the last 120 seconds and is told that the piece goes on,
+  so only the last part gets an ending. It has no memory beyond that, so long tracks can wander.
+- **Interrupted?** Run it again with the same `--name` and `-d`; it carries on after the last finished part.
+- **Don't like a part?** Delete it and every later part, then run it again with a new `--seed`.
+- **Want it longer?** Delete the last part, which holds the ending, and run it again with a larger `-d`. The new joined
+  file becomes `dub_full-2`.
+- **Sections** (`-s`) are spread evenly over the whole track.
+- **Disk:** a lossless copy of each part is kept in `state/` so the full version is encoded only once. Allow roughly 5-10 MB
+  per minute.
 
 ## Good to know
 
