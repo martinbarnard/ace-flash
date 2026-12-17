@@ -70,11 +70,22 @@ finishes even if the session closes.
   The model hears up to the last 120 seconds. It may still put a short break near the join; try another `--at` or seed.
 - **Saved state:** continuing needs the track's data in `state/`, about 0.8 MB per minute. If you delete it, the track
   still plays but can't be continued.
-- **Privacy:** sharing a track shares its prompt, which is stored in the file.
 - **Repeatability:** the same settings and seed gave identical audio on one machine. Other GPUs or engine versions may
   differ.
 - **Out of GPU memory?** Add `"session_options": {"mem_saver": true}` to the model in `server.json`, then run
   `ace down`. This can change the audio for a given seed.
+
+## Security
+
+This is a personal tool for one trusted user. It has no logins or sandbox.
+
+- **The MCP server can read any text file you can.** An agent can pass any path as `prompt_file`, including keys or
+  settings, without going through your client's own file permissions. The text is then stored in the generated track and
+  `inspect` can read it back. Only connect agents you trust, and approve calls to these tools yourself if you are unsure.
+- **It can create audio files in any folder you can write to.** It never replaces existing files.
+- **The engine has no password.** It listens only on 127.0.0.1, but any program on the same machine can use it. Don't
+  change `host` in `server.json` to expose it to a network.
+- **Tracks contain their prompt.** Check with `ace info` before you share one.
 
 ## Files
 
