@@ -1,10 +1,12 @@
 """Offline tests (no GPU): .venv/bin/python -m unittest"""
 import io
 import math
+import os
 import pathlib
 import struct
 import subprocess
 import tempfile
+import time
 import unittest
 import unittest.mock
 import wave
@@ -175,22 +177,23 @@ class Long(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.out, self.asked = folder.name, []
-        for name, value in (("STATES", pathlib.Path(folder.name, "state")), ("synthesize", fake_engine(self.asked))):
+        for name, value in (("STATES", pathlib.Path(folder.name, "state")), ("synthesize", fake_engine(self.asked)),
+                            ("STOP_FILE", pathlib.Path(folder.name, "stop"))):
             patch = unittest.mock.patch.object(acelib, name, value)
             patch.start()
             self.addCleanup(patch.stop)
 
     def make(self, total, prompt="p", **kw):
-        return acelib.render_long(prompt, total, name="x", out_dir=self.out, part=30, **{"fmt": "flac", **kw})
+        return acelib.render_long(prompt, total, **{"name": "x", "out_dir": self.out, "part": 30, "fmt": "flac", **kw})
 
     def frames(self, path):
         data = pcm(path)
-        return [struct.unpack_from("<h", data, i)[0] for i in range(0, len(data), acelib.WAV_FRAME)]
+        return [struct.unpack_from("<h", data, i)[0] for i in range(0, len(data) - 4 * 192000, acelib.WAV_FRAME)]  # not the fade
 
     def test_joins_are_exact_and_only_the_last_part_ends(self):
         result = self.make(200, sections=["Intro", "Main", "Outro"])
         self.assertAlmostEqual(result["audio_seconds"], 200, delta=1)  # the total is approximate
-        self.assertEqual(self.frames(result["path"]), list(range(round(result["audio_seconds"] * acelib.FPS))))
+        self.assertEqual(self.frames(result["path"]), list(range(round(result["audio_seconds"] * acelib.FPS) - 100)))
         self.assertEqual(["plan_duration" in p for p in self.asked], [True] * (len(self.asked) - 1) + [False])
         self.assertLessEqual(max(p["continued_from"]["frames"] for p in self.asked[1:]), acelib.CONTEXT)
         self.assertEqual((self.asked[0]["sections"], self.asked[-1]["sections"]), (["Intro"], ["Outro"]))
@@ -202,9 +205,12 @@ class Long(unittest.TestCase):
             self.make(120, stopped=lambda: len(self.asked) == 2)
         result = self.make(120, prompt=None, fmt=None)
         self.assertEqual(len(self.asked), 4)
-        self.assertEqual(self.frames(result["path"]), list(range(120 * acelib.FPS)))
-        with self.assertRaisesRegex(acelib.AceError, "ending"):
+        self.assertEqual(self.frames(result["path"]), list(range(120 * acelib.FPS - 100)))
+        with self.assertRaisesRegex(acelib.AceError, "finished"):
             self.make(300)
+        pathlib.Path(result["path"]).unlink()  # a join that failed is done again without generating
+        self.assertEqual(self.make(None, prompt=None)["parts"], 4)
+        self.assertEqual(len(self.asked), 4)
         folder = pathlib.Path(self.out, "x")
         (folder / "x_03.flac").unlink()
         with self.assertRaisesRegex(acelib.AceError, "part 03 is missing"):
@@ -212,7 +218,39 @@ class Long(unittest.TestCase):
         (folder / "x_04.flac").unlink()
         result = self.make(180, seed=5)
         self.assertEqual(pathlib.Path(result["path"]).name, "x_full-2.flac")
-        self.assertEqual(self.frames(result["path"]), list(range(180 * acelib.FPS)))
+        self.assertEqual(self.frames(result["path"]), list(range(180 * acelib.FPS - 100)))
+
+    def test_settings_carry_over(self):
+        with self.assertRaises(acelib.AceError):
+            self.make(90, "é" * 3000, rewrite=True, steps=9, sections=["A", "B", "C"], fmt="mp3", stopped=lambda: bool(self.asked))
+        self.make(None, None, name="x.mp3", part=None, fmt=None)
+        self.assertEqual([(p["rewrite"], p["steps"], p["sections"]) for p in self.asked],
+                         [(True, 9, [s]) for s in "ABC"])
+        self.assertTrue(pathlib.Path(self.out, "x", "x_full.mp3").is_file())
+
+    def test_parts_that_end_too_soon_are_tried_again(self):
+        short = fake_engine([], shortfall=28 * acelib.FPS)
+        good = acelib.synthesize
+        calls = []
+
+        def flaky(params, on_start):
+            calls.append(params)
+            return (short if len(calls) in (2, 3) else good)(params, on_start)
+        with unittest.mock.patch.object(acelib, "synthesize", flaky):
+            result = self.make(90)
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(self.frames(result["path"]), list(range(90 * acelib.FPS - 100)))
+        with unittest.mock.patch.object(acelib, "synthesize", short), self.assertRaisesRegex(acelib.AceError, "keeps ending"):
+            self.make(90, name="y")
+
+    def test_ace_down_stops_it_and_a_folder_has_one_writer(self):
+        def down(part):
+            with self.assertRaisesRegex(acelib.AceError, "already being worked on"):
+                self.make(300)
+            acelib.STOP_FILE.touch()
+            os.utime(acelib.STOP_FILE, (time.time() + 5,) * 2)
+        with self.assertRaisesRegex(acelib.AceError, "stopped after part 1"):
+            self.make(90, report=down)
 
     def test_a_part_from_another_take_is_refused(self):
         self.make(90)

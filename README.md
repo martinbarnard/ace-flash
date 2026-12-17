@@ -61,7 +61,8 @@ Tracks go to the `out/` folder of this project unless you pass `-o`. The engine 
 127.0.0.1:8077, and frees the GPU after 5 idle minutes (`idle_unload_ms` in `server.json`).
 
 MCP tools: `generate`, `generate_long`, `generate_batch`, `wait`, `cancel`, `inspect`, `engine`. A track that has started
-generating finishes even if the session closes, and that includes every part of a long one; `ace down` stops it.
+generating finishes even if the session closes, and that includes every part of a long one.
+`ace down` stops a long track after its current part; run it again once that part is done to stop the engine too.
 
 ## Long tracks
 
@@ -71,14 +72,18 @@ generating finishes even if the session closes, and that includes every part of 
     out/dub/dub_full.mp3                   the whole track
 
 - **Each part continues the one before.** The model hears up to the last 120 seconds and is told that the piece goes on,
-  so only the last part gets an ending. It has no memory beyond that, so long tracks can wander.
-- **Interrupted?** Run it again with the same `--name` and `-d`; it carries on after the last finished part.
+  so only the last part gets an ending. If it still stops too soon, that part is tried again, up to four times. It has no memory beyond that.
+- **Interrupted?** Run `ace long --name dub` again; it carries on after the last finished part with the same settings.
 - **Don't like a part?** Delete it and every later part, then run it again with a new `--seed`.
 - **Want it longer?** Delete the last part, which holds the ending, and run it again with a larger `-d`. The new joined
   file becomes `dub_full-2`.
 - **Sections** (`-s`) are spread evenly over the whole track.
-- **Disk:** a lossless copy of each part is kept in `state/` so the full version is encoded only once. Allow roughly 5-10 MB
-  per minute.
+- **Expect it to settle into a loop.** In a 30-minute test the joins, level and tempo held throughout, but from about
+  minute 11 the music stopped changing: no more breakdowns, and less bass than at the start. Sections, or redoing from a
+  part with a new seed, may help; neither has been tested for this.
+- **GPU memory:** 90-second parts peaked at 11.2 GB. Use a smaller `--part` on a smaller card.
+- **Disk:** a lossless copy of each part is kept in `state/` so the full version is encoded only once. Allow about 7 MB per
+  minute.
 
 ## Good to know
 

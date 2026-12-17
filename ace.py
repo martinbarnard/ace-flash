@@ -77,8 +77,7 @@ def generate_long(a):
 
     def report(r):
         print(json.dumps(r, ensure_ascii=False) if a.json else
-              f"[{r['part']}/{r['parts']}] {r['path']}  (now {clock(r['total_seconds'])}, took {r['took_seconds']:.0f} s)"
-              + ("  the model ended this part early" if r["ended_early"] else ""), flush=True)
+              f"[{r['part']}/{r['parts']}] {r['path']}  (now {clock(r['total_seconds'])}, took {r['took_seconds']:.0f} s)", flush=True)
 
     prompt = a.text if a.text is not None else acelib.read_prompt(a.prompt) if a.prompt else None
     r = acelib.render_long(prompt, a.duration, report, name=a.name, fmt=a.format, out_dir=a.out_dir,
@@ -128,16 +127,16 @@ def main():
     generation_options(c, "seconds to add (default 60)")
     c = sub.add_parser("long", help="make a track of any length in parts, or carry on with one (--name)")
     c.add_argument("prompt", nargs="?", help="prompt file; may be left out when carrying on")
-    generation_options(c, "approximate total, such as 30m or 1h30m")
-    c.add_argument("--part", type=seconds, default=90.0, help="approximate length of each part (default 90)")
-    c.set_defaults(format=None, duration=600.0)
+    generation_options(c, "approximate total, such as 30m or 1h30m (default 10m)")
+    c.add_argument("--part", type=seconds, help="approximate length of each part (default 90)")
+    c.set_defaults(format=None, duration=None, placement=None, steps=None, sampler=None, loop_depth=None)  # None: not given
     c = sub.add_parser("info", help="show what a track was made from")
     c.add_argument("track")
     c.add_argument("--json", action="store_true")
     sub.add_parser("up", help="start the engine and load the model")
     sub.add_parser("status", help="show engine and GPU memory")
     sub.add_parser("unload", help="free GPU memory, keep the engine running")
-    sub.add_parser("down", help="stop the engine")
+    sub.add_parser("down", help="stop the engine, and long tracks after their current part")
     a = p.parse_args()
     if a.command == "gen":
         generate(a)

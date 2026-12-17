@@ -49,14 +49,17 @@ class Track(BaseModel):
 
 
 class LongTrack(BaseModel):
-    """A track of any length, made in parts. Give prompt_file or prompt; leave both out to carry on with a named track."""
+    """A track of any length, made in parts. Give prompt_file or prompt; leave both out to carry on with a named track.
+
+    When carrying on, settings that are left out stay as they were.
+    """
     prompt_file: Annotated[str | None, Field(description="Preferred. Path to a UTF-8 text file, or to a track made here (reuses its embedded prompt)")] = None
     prompt: Annotated[str | None, Field(description="Inline prompt, copied exactly")] = None
     duration: Annotated[float, Field(ge=20, description="Approximate total length in seconds, including parts that already exist")]
     name: Annotated[str | None, Field(description="Folder and file name. If it already holds parts, work carries on from the last one")] = None
-    part: Annotated[float, Field(ge=20, le=180, description="Approximate length of each part in seconds")] = 90
+    part: Annotated[float | None, Field(ge=20, le=180, description="Approximate length of each part in seconds; default 90")] = None
     sections: Annotated[list[str], Field(description='Section tags for the whole track, spread evenly over its parts, e.g. "Intro - Sparse Rhodes"')] = []
-    placement: Annotated[Literal["caption_prefix", "lyric_skeleton", "structure_line"], Field(description="Where section tags go")] = "caption_prefix"
+    placement: Annotated[Literal["caption_prefix", "lyric_skeleton", "structure_line"] | None, Field(description="Where section tags go; default caption_prefix")] = None
     seed: Annotated[int | None, Field(ge=0, le=4294967295, description="Random when omitted. Change it to get a different continuation after deleting parts")] = None
     format: Annotated[Literal["mp3", "flac", "wav"] | None, Field(description="Default mp3, or the format of existing parts")] = None
     out_dir: Annotated[str | None, Field(description="Absolute folder that gets the <name> folder; default is the project's out/")] = None
@@ -113,7 +116,7 @@ def worker():
 
 def view(job):
     out = {"job": job["id"], "state": job["state"], "seed": job["seed"]}
-    if job["state"] in ("running", "stopping"):
+    if job["state"] in ("running", "stopping") and "started" in job:
         out["running_seconds"] = round(time.monotonic() - job["started"], 1)
     return out | {k: job[k] for k in ("progress", "result", "error") if k in job}
 
@@ -143,7 +146,7 @@ def prepare_long(track):
     planned = acelib.plan_long(**options)  # fail now, not after generating
     options.update(seed=planned["seed"], name=planned["name"])
     return {"seed": planned["seed"], "work": {"long": options}, "receipt": {
-        "folder": planned["folder"], "existing_parts": len(planned["parts"]), "parts_to_make": len(planned["plans"]),
+        "folder": str(planned["folder"]), "existing_parts": len(planned["parts"]), "parts_to_make": len(planned["plans"]),
         "prompt_receipt": acelib.prompt_receipt(planned["prompt"])}}
 
 
@@ -221,11 +224,11 @@ def cancel(jobs: Annotated[list[str], Field(min_length=1)]) -> dict:
         for job in picked:
             if job["state"] == "queued":
                 job["state"] = "cancelled"
+            elif "long" in job["work"] and job["state"] in ("waiting", "running"):
+                job["state"] = "stopping"  # cancelled once the process has exited
+                job["child"].terminate()
             elif job["state"] == "waiting":
                 job["state"] = "cancelled"
-                job["child"].terminate()
-            elif job["state"] == "running" and "long" in job["work"]:
-                job["state"] = "stopping"
                 job["child"].terminate()
         changed.notify_all()
         return {"jobs": [view(j) for j in picked]}

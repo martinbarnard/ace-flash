@@ -8,5 +8,6 @@
 /engine.lock
 /server.log
 /server.pid
+/stop
 .venv/
 __pycache__/

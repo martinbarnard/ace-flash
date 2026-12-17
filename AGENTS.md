@@ -29,6 +29,9 @@ which drives a patched audio.cpp server. Read `README.md` first for behaviour an
 tail that is not in the part's audio. The next part renders that tail again, so each join falls in audio both parts agree
 on. Keep the two in step if you change `OVERLAP` or `CONTEXT`.
 
+The model decides when to end from the planned length, not from what it hears. With 120 seconds of context and a plan of
+270 seconds it stopped within 5 seconds every time; with 450 it never did. Keep `PLAN_AHEAD` large.
+
 ## Changing the engine
 
 The patched source is in `engine/src` after a build. Edit it there, rebuild with `engine/build.sh`, then save the change:

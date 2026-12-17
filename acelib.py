@@ -6,6 +6,7 @@ import array
 import base64
 import contextlib
 import fcntl
+import glob
 import hashlib
 import http.client
 import io
@@ -34,6 +35,7 @@ OUT = ROOT / "out"
 STATES = ROOT / "state"  # resumable generation state, one pair of files per track
 PID_FILE = ROOT / "server.pid"
 LOCK_FILE = ROOT / "engine.lock"
+STOP_FILE = ROOT / "stop"  # touched by stop(), so long tracks do not start another part
 
 LIMIT = 4096  # audio.cpp ace_music/session.cpp: code points, wrapper included
 PLAN_LIMIT = 2048  # characters, the official limit for a given plan description
@@ -43,7 +45,7 @@ FRAME_BYTES = 4 + 128 * 4  # one int32 music code, then 128 float32 latents
 WAV_HEADER, WAV_FRAME = 44, 48000 // FPS * 4  # bytes; 48 kHz 16-bit stereo
 CONTEXT = 120 * FPS  # frames the model rereads when continuing
 OVERLAP = 2 * FPS  # frames at the end of a part that the next part renders again, so the join falls in settled audio
-HEADROOM = 60  # seconds a part plans past its end, so only the last part winds down
+PLAN_AHEAD = 600  # seconds every part but the last plans for. The model ends a piece by this number, even far too soon
 FORMATS = ("mp3", "flac", "wav")
 ATTRIBUTION = "Made with ACE Music v1 Flash - https://acemusic.ai"
 
@@ -308,6 +310,8 @@ def unload():
 
 
 def stop():
+    """Stop the engine. Long tracks being made stop too, after their current part."""
+    STOP_FILE.touch()
     with engine_lock(wait=False):
         pid = _pid()
         if pid is None:
@@ -399,10 +403,10 @@ def _publish(tmp, target):
     raise AceError(f"too many files named like {target}")
 
 
-def encode(audio, record, fmt, target):
+def encode(audio, record, fmt, target, fade=0):
     """Write audio to target as fmt with the record embedded; returns the final path.
 
-    audio is wav bytes, or a list of lossless files to join.
+    audio is wav bytes to fade out over the last fade seconds, or a list of files in STATES to join.
     """
     packed = json.dumps(record)  # ASCII-escaped, so it survives any tag encoding
     tags = {"title": record["title"], "copyright": ATTRIBUTION}
@@ -426,6 +430,8 @@ def encode(audio, record, fmt, target):
                 f.writelines(f"file {path.name}\n" for path in audio)
             source, audio = ["-f", "concat", "-i", listing], None
         cmd = ["ffmpeg", "-hide_banner", "-v", "error", "-y", *source, "-map_metadata", "-1", *codec]
+        if fade:
+            cmd += ["-af", f"afade=t=out:st={max(0, (len(audio) - WAV_HEADER) / WAV_FRAME / FPS - fade):.3f}:d={fade}"]
         for key, value in tags.items():
             cmd += ["-metadata", f"{key}={value}"]
         done = subprocess.run([*cmd, tmp], input=audio or b"", capture_output=True)
@@ -532,25 +538,28 @@ def long_sections(sections, n, count):
     return sections[first:max(first + 1, (n + 1) * len(sections) // count)]
 
 
-def plan_long(prompt, total, name=None, fmt=None, out_dir=None, sections=(), seed=None, part=90.0, **settings):
+def plan_long(prompt, total=None, name=None, fmt=None, out_dir=None, sections=(), seed=None, part=None, **settings):
     """Validate a long track up front and work out the parts still to make.
 
-    If the folder already holds parts of this name, the plan carries on from the last one.
+    If the folder already holds parts of this name, the plan carries on from the last one, and whatever is not given
+    here stays as it was. settings are plan's; None means not given.
     """
+    parent = pathlib.Path(out_dir).expanduser() if out_dir else OUT
+    if name:
+        name = re.sub(rf"\.({'|'.join(FORMATS)})$", "", name)
+    parts = long_parts(parent / name, name) if name and "/" not in name else []
+    settings = {k: v for k, v in settings.items() if v is not None}
+    if parts:
+        last = parts[-1]["long"]
+        prompt = parts[-1]["prompt"] if prompt is None else prompt
+        total, part, seed = total or last["total"], part or last["part"], last["seed"] if seed is None else seed
+        sections, settings = list(sections or last["sections"]), {**last["settings"], **settings}
+        fmt = fmt or pathlib.Path(parts[-1]["path"]).suffix.lstrip(".")
+    total, part, fmt, sections = total or 600, part or 90, fmt or "mp3", list(sections or ())
     if not (math.isfinite(part) and 20 <= part <= 180):
         raise AceError("part length must be 20-180 seconds")
     if not (math.isfinite(total) and total >= 20):
         raise AceError("a long track must be at least 20 seconds")
-    parent = pathlib.Path(out_dir).expanduser() if out_dir else OUT
-    parts = long_parts(parent / name, name) if name and "/" not in name else []
-    if parts:
-        last = parts[-1]
-        if last["long"]["next"] is None:
-            raise AceError(f"this track already has its ending; delete {pathlib.Path(last['path']).name} to carry on from before it")
-        prompt = last["prompt"] if prompt is None else prompt
-        seed = last["long"]["seed"] if seed is None else seed
-        fmt = fmt or pathlib.Path(last["path"]).suffix.lstrip(".")
-    fmt = fmt or "mp3"
     if fmt == "wav" and total > 6 * 3600:
         raise AceError("WAV files cannot hold more than 6 hours; use flac")
     if prompt is None:
@@ -558,72 +567,107 @@ def plan_long(prompt, total, name=None, fmt=None, out_dir=None, sections=(), see
     seed = plan(prompt, seed=seed, **settings)["seed"]
     name = target_path({"prompt": prompt, "seed": seed}, fmt, out_dir, name).stem
     folder = parent / name
-    done = sum(p["long"]["frames"] for p in parts)
-    missing = total * FPS - done
-    if missing < 10 * FPS:
-        raise AceError(f"the parts already last {done / FPS:.0f} s; ask for a longer total")
-    count = len(parts) + max(1, round(missing / FPS / part))
-    length = missing / FPS / (count - len(parts))
+    missing = total * FPS - sum(p["long"]["frames"] for p in parts)
+    if parts and parts[-1]["long"]["next"] is None:  # the ending is there, so at most the joined file is missing
+        for path in folder.glob(f"{glob.escape(name)}_full*"):
+            if read_params(path).get("last_part") == parts[-1]["state"]:
+                raise AceError(f"this track is finished: {path}. To make it longer, delete "
+                               f"{pathlib.Path(parts[-1]['path']).name}, which holds the ending, and ask for a longer total")
+        count = len(parts)
+    elif missing < 10 * FPS:
+        raise AceError(f"the parts already last {total - missing / FPS:.0f} s; ask for a longer total")
+    else:
+        count = len(parts) + max(1, round(missing / FPS / part))
     # Check every part's prompt now, not an hour in.
-    plans = [plan(prompt, long_sections(list(sections), n, count), duration=length, seed=(seed + 1000 * n) % 2**32, **settings)
-             for n in range(len(parts), count)]
-    return {"prompt": prompt, "name": name, "folder": str(folder), "fmt": fmt, "seed": seed, "parts": parts, "plans": plans,
-            "count": count}
+    plans = [plan(prompt, long_sections(sections, n, count), duration=missing / FPS / (count - len(parts)),
+                  seed=(seed + 1000 * n) % 2**32, **settings) for n in range(len(parts), count)]
+    return {"prompt": prompt, "total": total, "name": name, "fmt": fmt, "out_dir": out_dir, "sections": sections, "seed": seed,
+            "part": part, "settings": settings, "folder": folder, "parts": parts, "plans": plans, "count": count}
 
 
-def render_long(prompt, total, report=lambda part: None, on_start=lambda: None, stopped=lambda: False, **options):
-    """Generate a track of about total seconds in parts, each continuing the one before. Options are plan_long's.
+def _render_part(params, before, final, on_start):
+    """Generate one part, trying again when the model ends the piece too soon.
 
-    Writes <name>/<name>_01, _02... and then <name>_full. stopped() is asked before each part; finished parts are kept.
+    Returns (params used, wav, engine version, state payload, state metadata).
     """
-    job = plan_long(prompt, total, **options)
-    prompt, name, folder, fmt, seed = job["prompt"], job["name"], pathlib.Path(job["folder"]), job["fmt"], job["seed"]
-    parts, count = job["parts"], job["count"]
-    done = sum(p["long"]["frames"] for p in parts)
-    for n, params in enumerate(job["plans"], len(parts) + 1):
-        if stopped():
-            raise AceError(f"stopped after part {n - 1}; run it again with the same name to carry on")
-        began, final, before = time.monotonic(), n == count, parts[-1] if parts else None
-        skip = 0
-        params["duration"] = round(params["duration"] + (0 if final else OVERLAP / FPS) - (OVERLAP / FPS if before else 0), 2)
-        if before:
-            context = before["long"]["context"]
-            skip = context - OVERLAP
-            params["continued_from"] = {"title": before["title"], "state": before["long"]["next"], "frames": context}
-        if not final:
-            params["plan_duration"] = round((before["long"]["context"] / FPS if before else 0) + params["duration"] + HEADROOM)
-        wav, version, result = synthesize(params, on_start)
+    context = before["long"]["context"] if before else 0
+    wanted = params["duration"] = round(params["duration"] + (0 if final else OVERLAP / FPS) - (OVERLAP / FPS if before else 0), 2)
+    if before:
+        params["continued_from"] = {"title": before["title"], "state": before["long"]["next"], "frames": context}
+    best = None
+    for attempt in range(4):
+        tried = {**params, "seed": (params["seed"] + attempt) % 2**32}
+        if not final or attempt >= 2:  # an ending that keeps coming too soon is replaced by a fade-out
+            tried["plan_duration"] = PLAN_AHEAD
+        wav, version, result = synthesize(tried, on_start)
         state = engine_state(result)
         if state is None:
             raise AceError("long tracks need the patched engine; see engine/build.sh")
-        payload, meta = state
-        end = meta["frames"]
-        stop = end if final else end - OVERLAP
-        if stop - skip < 5 * FPS:
-            raise AceError(f"the model stopped right at the start of part {n}; run again with another --seed to carry on")
-        following = None
-        if not final:
-            following = write_state(*cut_state(payload, meta, max(0, end - CONTEXT), end))
-        key = write_state(*cut_state(payload, meta, skip, stop))
-        target = target_path(params, fmt, str(folder), f"{name}_{n:02d}")
-        record = {**params, "title": target.stem, "engine": f"audio.cpp {version}", "model": _model_info(),
-                  "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "attribution": ATTRIBUTION, "state": key, "plan": meta["plan"],
-                  "long": {"after": before["state"] if before else None, "next": following, "context": min(end, CONTEXT),
-                           "frames": stop - skip, "seed": seed}}
-        audio = _wav(wav[WAV_HEADER + skip * WAV_FRAME:WAV_HEADER + stop * WAV_FRAME])
-        encode(audio, record, "flac", STATES / f"{key}.flac")  # kept lossless for the full version
-        path = encode(audio, record, fmt, target)
-        parts.append({**record, "path": str(path)})
-        done += stop - skip
-        report({"part": n, "parts": count, "path": str(path), "audio_seconds": round((stop - skip) / FPS, 2),
-                "total_seconds": round(done / FPS, 2), "ended_early": end - skip < (params["duration"] - 1) * FPS + (OVERLAP if before else 0),
-                "took_seconds": round(time.monotonic() - began, 1)})
-    target = next(p for p in _names(folder / f"{name}_full.{fmt}") if not p.exists())
-    settings = {k: options[k] for k in ("placement", "steps", "sampler", "loop_depth", "rewrite", "bpm", "key", "meter") if k in options}
-    record = {**plan(prompt, seed=seed, **settings), "sections": list(options.get("sections") or ()), "duration": round(done / FPS, 2), "title": target.stem,
-              "model": _model_info(), "attribution": ATTRIBUTION, "state": None, "parts": [p["title"] for p in parts]}
-    path = encode([STATES / f"{p['state']}.flac" for p in parts], record, fmt, target)
-    return {"path": str(path), "parts": len(parts), "audio_seconds": round(done / FPS, 2), "seed": seed}
+        new = (state[1]["frames"] - context) / FPS
+        if best is None or new > best[0]:
+            best = new, (tried, wav, version, *state)
+        if new >= (wanted / 2 if final else wanted - 1):
+            break
+    if best[0] < 10 and best[0] < wanted - 1:
+        raise AceError("the model keeps ending the piece here; run it again with another seed, or delete the last part first")
+    return best[1]
+
+
+def render_long(prompt, total=None, report=lambda part: None, on_start=lambda: None, stopped=lambda: False, **options):
+    """Generate a track of about total seconds in parts, each continuing the one before. Options are plan_long's.
+
+    Writes <name>/<name>_01, _02... and then <name>_full. It stops before the next part if stopped() says so or
+    ace down was used; finished parts are kept.
+    """
+    began_at = time.time()
+    job = plan_long(prompt, total, **options)
+    folder, name, fmt = job["folder"], job["name"], job["fmt"]
+    folder.mkdir(exist_ok=True)
+    lock = os.open(folder, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise AceError(f"{folder} is already being worked on") from None
+        # Look again now that nobody else can add parts.
+        job = plan_long(**{k: job[k] for k in ("prompt", "total", "name", "fmt", "out_dir", "sections", "seed", "part")},
+                        **job["settings"])
+        parts, count = job["parts"], job["count"]
+        done = sum(p["long"]["frames"] for p in parts)
+        for n, params in enumerate(job["plans"], len(parts) + 1):
+            if stopped() or (STOP_FILE.exists() and STOP_FILE.stat().st_mtime > began_at):
+                raise AceError(f"stopped after part {n - 1}; run it again with the same name to carry on")
+            began, final, before = time.monotonic(), n == count, parts[-1] if parts else None
+            params, wav, version, payload, meta = _render_part(params, before, final, on_start)
+            context = before["long"]["context"] if before else 0
+            skip, end = context - OVERLAP if before else 0, meta["frames"]
+            stop = end if final else end - OVERLAP
+            following = None if final else write_state(*cut_state(payload, meta, max(0, end - CONTEXT), end))
+            key = write_state(*cut_state(payload, meta, skip, stop))
+            target = target_path(params, fmt, str(folder), f"{name}_{n:02d}")
+            record = {**params, "title": target.stem, "engine": f"audio.cpp {version}", "model": _model_info(),
+                      "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "attribution": ATTRIBUTION, "state": key,
+                      "plan": meta["plan"],
+                      "long": {"after": before["state"] if before else None, "next": following,
+                               "context": min(end, CONTEXT), "frames": stop - skip,
+                               **{k: job[k] for k in ("total", "part", "seed", "sections", "settings")}}}
+            audio = _wav(wav[WAV_HEADER + skip * WAV_FRAME:WAV_HEADER + stop * WAV_FRAME])
+            # The model was cut off rather than ending by itself, so fade out.
+            fade = 4 if final and end - context >= int(params["duration"] * FPS) else 0
+            lossless = encode(audio, record, "flac", STATES / f"{key}.flac", fade)  # kept for the full version
+            path = encode([lossless], record, fmt, target)
+            parts.append({**record, "path": str(path)})
+            done += stop - skip
+            report({"part": n, "parts": count, "path": str(path), "audio_seconds": round((stop - skip) / FPS, 2),
+                    "total_seconds": round(done / FPS, 2), "took_seconds": round(time.monotonic() - began, 1)})
+        target = next(p for p in _names(folder / f"{name}_full.{fmt}") if not p.exists())
+        record = {**plan(job["prompt"], seed=job["seed"], **job["settings"]), "sections": job["sections"],
+                  "duration": round(done / FPS, 2), "title": target.stem, "model": _model_info(), "attribution": ATTRIBUTION,
+                  "state": None, "parts": [p["title"] for p in parts], "last_part": parts[-1]["state"]}
+        path = encode([STATES / f"{p['state']}.flac" for p in parts], record, fmt, target)
+        return {"path": str(path), "parts": len(parts), "audio_seconds": round(done / FPS, 2), "seed": job["seed"]}
+    finally:
+        os.close(lock)
 
 
 def _wav(pcm):
@@ -648,18 +692,17 @@ if __name__ == "__main__":  # one queued job for mcp_server.py: JSON on stdin, J
     def started():
         if "long" in job:  # from here a cancel lets the current part finish
             signal.signal(signal.SIGTERM, lambda *_: stop_asked.append(True))
-        print('{"started": true}', flush=True)
+        tell({"started": True})
 
-    def progress(part):
-        with contextlib.suppress(BrokenPipeError):
-            print(json.dumps({"progress": part}), flush=True)
+    def tell(message):
+        with contextlib.suppress(BrokenPipeError):  # the session that asked may be gone; the track is saved anyway
+            print(json.dumps(message), flush=True)
 
     try:
         if "long" in job:
-            done = {"result": render_long(**job["long"], report=progress, on_start=started, stopped=lambda: bool(stop_asked))}
+            done = {"result": render_long(**job["long"], report=lambda part: tell({"progress": part}), on_start=started, stopped=lambda: bool(stop_asked))}
         else:
             done = {"result": render(job["params"], *job["target"], on_start=started)}
     except Exception as e:
         done = {"error": str(e) or repr(e)}
-    with contextlib.suppress(BrokenPipeError):  # the session that asked may be gone; the track is saved anyway
-        print(json.dumps(done), flush=True)
+    tell(done)
