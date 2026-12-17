@@ -1,8 +1,10 @@
 /bin/
 /models/*.gguf
+/models/*.part
 /out/
 /state/
 /engine/src/
+/engine/src.tmp/
 /engine.lock
 /server.log
 /server.pid

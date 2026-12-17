@@ -12,13 +12,16 @@ from Claude Code (MCP).
 It runs [audio.cpp](https://github.com/0xShug0/audio.cpp) with a small patch. This is an independent project, not
 affiliated with ACE Music or audio.cpp.
 
+**Built with AI:** the code, engine patch and documentation were written by Claude (Anthropic) in Claude Code, directed
+by Martin Barnard. Review it as you would any code from a stranger.
+
 ## Requirements
 
 Developed on Ubuntu 22.04 with an RTX 4070 Ti (12 GB); nothing else has been tested.
 
 - 64-bit Linux with glibc 2.35 or newer, and an NVIDIA GPU with its driver
 - CUDA 12.8 toolkit and Docker, to build the engine
-- Python 3.10 or newer (with `python3-venv` for the MCP server), `ffmpeg`, `git`, `curl`
+- Python 3.10 or newer with `python3-venv`, `ffmpeg`, `git`, `curl`
 - About 10 GB of disk for the weights, engine and build
 
 A 60-second track takes roughly 40 seconds on that GPU. A 240-second track peaked at 11.2 GB of GPU memory.
@@ -27,20 +30,18 @@ A 60-second track takes roughly 40 seconds on that GPU. A 240-second track peake
 
     git clone https://github.com/martinbarnard/ace-flash && cd ace-flash
 
-    # 1. Engine: built in Docker, installed in bin/
-    engine/build.sh                       # RTX 40 series; for RTX 30 use: CUDA_ARCH=86 engine/build.sh
+    # 1. Patched engine, model weights (6.8 GB) and Python packages
+    ./build.sh
 
-    # 2. Weights (6.8 GB), under the licence in models/LICENSE
-    curl -L -C - -o models/ace-music-v1-flash-q8_0.gguf \
-      https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF/resolve/61ee69f3f79198fad2618a53cb94059f6c5697f7/ace-music-v1-flash-q8_0.gguf
-    (cd models && sha256sum -c ace-music-v1-flash-q8_0.gguf.sha256)
-
-    # 3. The ace command, in any folder on your PATH
+    # 2. The ace command, in any folder on your PATH
     mkdir -p ~/.local/bin && ln -s "$PWD/ace.py" ~/.local/bin/ace
 
-    # 4. Optional: the MCP server for Claude Code
-    python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+    # 3. Optional: the MCP server for Claude Code
     claude mcp add -s user ace-flash -- "$PWD/.venv/bin/python" "$PWD/mcp_server.py"
+
+`build.sh` fetches audio.cpp v0.9.8-mr3-acemusic, applies `engine/continuation.patch`, builds it for your GPU and
+installs it in `bin/`. It then downloads the weights and checks them. Both versions are pinned, and you can run it again
+safely. Downloading the weights means accepting the licence in `models/LICENSE`.
 
 If CUDA 12.8 is not in `/usr/local/cuda-12.8`, set `CUDA_HOME` when building.
 
@@ -54,8 +55,8 @@ If CUDA 12.8 is not in `/usr/local/cuda-12.8`, set `CUDA_HOME` when building.
     ace info out/some-track.mp3                        # prompt, seed, settings and plan
     ace up | status | unload | down                    # control the engine
 
-Tracks go to the `out/` folder of this project unless you pass `-o`. The engine starts when needed, listens only on 127.0.0.1:8077, and frees the
-GPU after 5 idle minutes (`idle_unload_ms` in `server.json`).
+Tracks go to the `out/` folder of this project unless you pass `-o`. The engine starts when needed, listens only on
+127.0.0.1:8077, and frees the GPU after 5 idle minutes (`idle_unload_ms` in `server.json`).
 
 MCP tools: `generate`, `generate_batch`, `wait`, `cancel`, `inspect`, `engine`. A track that has started generating
 finishes even if the session closes.
@@ -95,6 +96,7 @@ This is a personal tool for one trusted user. It has no logins or sandbox.
 | `mcp_server.py` | MCP server (stdio) |
 | `acelib.py` | Shared core: prompts, engine control, encoding, metadata |
 | `serve.sh`, `server.json` | Engine start script and settings |
+| `build.sh` | Sets everything up |
 | `engine/` | The audio.cpp patch and its build |
 | `test_ace.py` | Tests that need no GPU: `python3 -m unittest` |
 
