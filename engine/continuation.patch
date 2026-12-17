@@ -1,0 +1,330 @@
+diff --git a/model_specs/ace_music.json b/model_specs/ace_music.json
+index f464016..6ad9e37 100644
+--- a/model_specs/ace_music.json
++++ b/model_specs/ace_music.json
+@@ -82,6 +82,30 @@
+         "max": 3,
+         "default": 2,
+         "required": false
++      },
++      {
++        "name": "plan_caption",
++        "type": "string",
++        "description": "Description used in the plan and by the diffusion transformer, replacing the one the model would write.",
++        "required": false
++      },
++      {
++        "name": "bpm",
++        "type": "string",
++        "description": "Tempo to put in the plan.",
++        "required": false
++      },
++      {
++        "name": "keyscale",
++        "type": "string",
++        "description": "Key to put in the plan, such as F minor.",
++        "required": false
++      },
++      {
++        "name": "timesignature",
++        "type": "string",
++        "description": "Beats per bar to put in the plan.",
++        "required": false
+       }
+     ],
+     "session": [
+diff --git a/src/models/ace_music/session.cpp b/src/models/ace_music/session.cpp
+index 19211b4..5dd7895 100644
+--- a/src/models/ace_music/session.cpp
++++ b/src/models/ace_music/session.cpp
+@@ -15,6 +15,7 @@
+ #include <algorithm>
+ #include <chrono>
+ #include <cmath>
++#include <cstring>
+ #include <functional>
+ #include <limits>
+ #include <random>
+@@ -26,6 +27,95 @@ namespace {
+ 
+ constexpr const char * kFamily = "ace_music";
+ 
++// Resumable generation state (local addition, not upstream).
++// Payload: frames little-endian int32 music codes, then frames * 128 float32
++// latents. Meta: frames, plan, caption, lyrics.
++constexpr const char * kStateId = "ace_music.state";
++// Earlier frames the language model rereads when continuing (120 s). All latents
++// are still decoded, so the output always holds the whole track.
++constexpr int64_t kContinueContextFrames = 3000;
++constexpr int64_t kStateFrameBytes = 4 + 128 * 4;
++
++struct State {
++    std::vector<int32_t> codes;
++    std::vector<float> latents;
++    std::string plan, caption, lyrics, plan_caption;
++};
++
++std::optional<State> read_state(const std::vector<runtime::VoiceArtifact> & artifacts) {
++    if (artifacts.empty())
++        return std::nullopt;
++    if (artifacts.size() != 1 || artifacts.front().id != kStateId)
++        throw runtime::InvalidRequestError("ACE Music accepts a single ace_music.state artifact");
++    const auto & artifact = artifacts.front();
++    const auto meta = [&](const std::string & key) {
++        const auto found = artifact.meta.find(key);
++        if (found == artifact.meta.end())
++            throw runtime::InvalidRequestError("ACE Music state is missing " + key);
++        return found->second;
++    };
++    const auto bytes = static_cast<int64_t>(artifact.payload.size());
++    const auto frames = bytes / kStateFrameBytes;
++    if (bytes % kStateFrameBytes || frames < 25 || meta("frames") != std::to_string(frames))
++        throw runtime::InvalidRequestError("ACE Music state is malformed or shorter than one second");
++    State state{std::vector<int32_t>(static_cast<size_t>(frames)), std::vector<float>(static_cast<size_t>(frames * 128)),
++                meta("plan"), meta("caption"), meta("lyrics"),
++                artifact.meta.count("plan_caption") ? artifact.meta.at("plan_caption") : ""};
++    std::memcpy(state.codes.data(), artifact.payload.data(), state.codes.size() * 4);
++    std::memcpy(state.latents.data(), artifact.payload.data() + state.codes.size() * 4, state.latents.size() * 4);
++    if (!std::all_of(state.codes.begin(), state.codes.end(), [](int32_t code) { return code >= 0 && code < 32768; }) ||
++        !std::all_of(state.latents.begin(), state.latents.end(), [](float value) { return std::isfinite(value); }))
++        throw runtime::InvalidRequestError("ACE Music state holds invalid codes or latents");
++    return state;
++}
++
++// Value of a top-level "key: value" plan line, or empty.
++std::string plan_line(const std::string & plan, const std::string & key) {
++    std::smatch match;
++    return std::regex_search(plan, match, std::regex("(^|\\n)" + key + ":([^\\n]*)")) ? match.str(2) : "";
++}
++
++void set_plan_line(std::string & plan, const std::string & key, const std::string & value) {
++    std::smatch match;
++    if (std::regex_search(plan, match, std::regex("(^|\\n)" + key + ":([^\\n]*)")))
++        plan.replace(static_cast<size_t>(match.position(2)), static_cast<size_t>(match.length(2)), value);
++}
++
++// A description as a "caption: ..." plan entry, laid out the way the model writes it
++// (PyYAML's dump: whitespace collapsed, wrapped after column 80, quoted only if needed).
++std::string plan_caption_entry(const std::string & text) {
++    std::vector<std::string> words;
++    std::istringstream stream(text);
++    for (std::string word; stream >> word;)
++        words.push_back(word);
++    if (words.empty())
++        throw runtime::InvalidRequestError("ACE Music plan_caption is blank");
++    const auto & first = words.front();
++    bool quoted = std::string("-?:,[]{}#&*!|>'\"%@`").find(first.front()) != std::string::npos || words.size() == 1;
++    for (const auto & word : words)
++        quoted = quoted || word.back() == ':' || word.front() == '#';
++    std::string out = "caption: ";
++    size_t column = out.size();
++    if (quoted) {
++        out += "'";
++        ++column;
++    }
++    for (size_t i = 0; i < words.size(); ++i) {
++        if (i && column > 80) {
++            out += "\n  ";
++            column = 2;
++        } else if (i) {
++            out += " ";
++            ++column;
++        }
++        for (const char c : words[i]) {
++            out += quoted && c == '\'' ? std::string("''") : std::string(1, c);
++            column += (static_cast<unsigned char>(c) & 0xC0) != 0x80;
++        }
++    }
++    return out + (quoted ? "'\n" : "\n");
++}
++
+ class Session final : public runtime::RuntimeSessionBase, public runtime::IOfflineVoiceTaskSession,
+                       public runtime::StreamingTtsSessionBase {
+     runtime::TaskSpec task_;
+@@ -50,14 +140,16 @@ class Session final : public runtime::RuntimeSessionBase, public runtime::IOffli
+ 
+     std::vector<int32_t> sample_stage(const std::string & prefix, const std::string & stage,
+                                      uint64_t seed, int64_t depth, int64_t maximum,
+-                                     const std::function<void(int32_t, bool)> & consume = {}) {
++                                     const std::function<void(int32_t, bool)> & consume = {},
++                                     const std::vector<int32_t> & history = {}) {
+         auto ids = assets_->lm_tokenizer->encode(prefix, true);
++        ids.insert(ids.end(), history.begin(), history.end());
+         if (static_cast<int64_t>(ids.size()) + maximum > 24576)
+             throw runtime::InvalidRequestError("ACE Music prompt and generation exceed the 24576-token context");
+         const auto offset = stage == "music" ? std::min({music_first_, eos_, im_end_}) : 0;
+         const auto count = stage == "music" ? std::max({music_last_, eos_, im_end_}) - offset + 1 : 0;
+         auto scores = lm_->prefill(ids, depth, static_cast<int64_t>(ids.size()) + maximum, offset, count);
+-        std::vector<int32_t> generated;
++        std::vector<int32_t> generated = history;
+         std::mt19937 random(static_cast<uint32_t>(seed));
+         sampling::HfSamplingOptions options;
+         options.temperature = stage == "abc" ? .7F : 1.0F;
+@@ -86,7 +178,7 @@ class Session final : public runtime::RuntimeSessionBase, public runtime::IOffli
+             sampling::HfTorchSamplingState state;
+             state.policy = &sampling_policy_;
+             state.seed = seed;
+-            state.call_index = static_cast<uint64_t>(i);
++            state.call_index = static_cast<uint64_t>(i) + history.size();
+             state.population_size = assets_->language_model.vocab_size;
+             state.token_index_offset = offset;
+             const auto selected = sampling::HfSampler().sample(scores, {}, options, scratch_, random,
+@@ -212,6 +304,22 @@ private:
+             runtime::find_option(request.options, {"generate_score"}).value_or("false"), "generate_score");
+         if (duration > 600 || duration < .08 || steps < 1)
+             throw runtime::InvalidRequestError("ACE Music duration_sec must be 0.08–600 and num_inference_steps must be positive");
++        const auto resumed = read_state(request.input_artifacts);
++        if (resumed && (score || streaming))
++            throw runtime::InvalidRequestError("ACE Music continuation does not support generate_score or streaming");
++        const auto maximum = static_cast<int64_t>(std::floor(duration * 25));
++        if (resumed && maximum < 25)
++            throw runtime::InvalidRequestError("ACE Music continuation must add at least one second");
++        // When continuing, duration_sec is what to add; the model plans for what it rereads plus that.
++        std::vector<int32_t> history;
++        auto planned = duration;
++        if (resumed) {
++            const auto kept = std::min<int64_t>(static_cast<int64_t>(resumed->codes.size()), kContinueContextFrames);
++            history.assign(resumed->codes.end() - kept, resumed->codes.end());
++            for (auto & code : history)
++                code += music_first_;
++            planned = std::round(static_cast<float>(kept + maximum) / 25.0F);
++        }
+         auto lyrics = runtime::find_option(request.options, {"lyrics"}).value_or("");
+         if (lyrics.empty())
+             lyrics = "[Instrumental]";
+@@ -221,10 +329,54 @@ private:
+         const auto chat = "<|im_start|>system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:<|im_end|>\n"
+             "<|im_start|>user\n" + user + "\n\n# Reference\nnone\nuse_abc: " + (score ? "true" : "false") +
+             "<|im_end|>\n<|im_start|>assistant\n";
++        // Plan overrides, as in the official pipeline: without them the model replaces the caption with its own.
++        const auto plan_caption = runtime::find_option(request.options, {"plan_caption"}).value_or("");
++        if (std::regex_search(plan_caption, std::regex(R"(</?think>|<\|[^|]*\|>)")))
++            throw runtime::InvalidRequestError("ACE Music plan_caption cannot contain model markers");
++        std::vector<std::pair<std::string, std::string>> given;  // in the order the plan lists them
++        for (const std::string key : {"bpm", "keyscale", "timesignature"}) {
++            auto value = runtime::find_option(request.options, {key}).value_or("");
++            if (value.find_first_of("\r\n:<>|'\"") != std::string::npos)
++                throw runtime::InvalidRequestError("ACE Music " + key + " holds unsupported characters");
++            if (value.empty() && resumed) {  // a continuation keeps the running tempo, key and metre
++                value = plan_line(resumed->plan, key);
++                value.erase(0, value.find_first_not_of(' ') == std::string::npos ? value.size() : value.find_first_not_of(' '));
++            }
++            if (!value.empty())
++                given.emplace_back(key, value);
++        }
+         std::string plan;
+         io::ConfigMap metadata;
+-        const auto duration_text = io::json::stringify_number(duration);
+-        for (int attempt = 0; attempt < 5; ++attempt) {
++        const auto duration_text = io::json::stringify_number(planned);
++        const auto parse_plan = [&] {
++            auto body = plan.substr(0, plan.size() - 8);
++            if (body.rfind("<think>", 0) == 0)
++                body.erase(0, 7);
++            metadata = io::yaml::parse_scalar_mapping(body);
++        };
++        if (resumed && resumed->caption == request.text_input->text && resumed->lyrics == lyrics &&
++            resumed->plan_caption == plan_caption &&
++            resumed->plan.size() > 8 && !plan_line(resumed->plan, "duration").empty()) {
++            plan = resumed->plan;
++            set_plan_line(plan, "duration", " " + duration_text);
++            for (const auto & [key, value] : given)
++                set_plan_line(plan, key, " " + value);
++            parse_plan();
++        } else if (!given.empty() || !plan_caption.empty()) {
++            // Write the known fields first, so the model chooses the rest to match them.
++            auto bpm = !given.empty() && given.front().first == "bpm" ? " " + given.front().second : std::string();
++            if (bpm.empty())
++                bpm = plan_line(assets_->lm_tokenizer->decode(sample_stage(chat, "plan", seed, depth, 1024)), "bpm");
++            if (!bpm.empty())
++                plan = "<think>\nbpm:" + bpm + "\n";
++            if (!plan_caption.empty() && !plan.empty()) {
++                plan += plan_caption_entry(plan_caption) + "duration: " + duration_text + "\n";
++                for (const auto & [key, value] : given)
++                    if (key == "keyscale")
++                        plan += "keyscale: " + value + "\n";
++            }
++        }
++        for (int attempt = 0; metadata.empty() && attempt < 5; ++attempt) {
+             const auto tokens = sample_stage(chat + plan, "plan", seed, depth, 1024);
+             plan += assets_->lm_tokenizer->decode(tokens);
+             const auto end = plan.find("</think>");
+@@ -241,10 +393,9 @@ private:
+                 plan = plan.substr(0, cut) + "duration: " + duration_text + "\n";
+                 continue;
+             }
+-            auto body = plan.substr(0, plan.size() - 8);
+-            if (body.rfind("<think>", 0) == 0)
+-                body.erase(0, 7);
+-            metadata = io::yaml::parse_scalar_mapping(body);
++            for (const auto & [key, value] : given)
++                set_plan_line(plan, key, " " + value);
++            parse_plan();
+             break;
+         }
+         if (metadata.empty())
+@@ -253,7 +404,7 @@ private:
+             const auto found = metadata.find(key);
+             return found == metadata.end() || found->second.empty() || found->second == "unknown" ? "N/A" : found->second;
+         };
+-        const auto caption = field("caption") == "N/A" ? request.text_input->text : field("caption");
++        const auto caption = !plan_caption.empty() ? plan_caption : field("caption") == "N/A" ? request.text_input->text : field("caption");
+         auto language = runtime::find_option(request.options, {"language"}).value_or("auto");
+         if (language == "auto")
+             language = field("language");
+@@ -261,7 +412,7 @@ private:
+         const auto prompt = "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\n" +
+             caption + "\n\n# Metas\n- bpm: " + field("bpm") + "\n- timesignature: " + field("timesignature") +
+             "\n- keyscale: " + field("keyscale") + "\n- duration: " +
+-            std::to_string(static_cast<int64_t>(std::ceil(duration))) + " seconds\n<|endoftext|>\n";
++            std::to_string(static_cast<int64_t>(std::ceil(planned))) + " seconds\n<|endoftext|>\n";
+         const auto lyric = "# Languages\n" + language + "\n\n# Lyric\n" + lyrics + "<|endoftext|>\n";
+         auto prefix = chat + plan;
+         if (score) {
+@@ -273,7 +424,6 @@ private:
+             prefix += "\n<abc>\n" + abc.substr(0, end + 6);
+         }
+         prefix += "\n\n";
+-        const auto maximum = static_cast<int64_t>(std::floor(duration * 25));
+         std::vector<int32_t> codes;
+         const auto text = encoders_->encode(prompt, lyric);
+         runtime::TaskResult result;
+@@ -297,6 +447,20 @@ private:
+                 stream_event_sink()(event);
+             }
+         };
++        if (resumed) {
++            // Recreate the state the loop below has after a non-final window.
++            codes = resumed->codes;
++            retained = resumed->latents;
++            const auto frames = static_cast<int64_t>(codes.size());
++            committed = (frames - std::min<int64_t>(frames, 256)) * 1920;
++            std::vector<float> pcm;
++            decoder_->decode(retained, 0, [&](const std::vector<float> & piece) {
++                pcm.insert(pcm.end(), piece.begin(), piece.end());
++            });
++            pending.assign(pcm.begin() + committed * 2, pcm.end());
++            pcm.resize(static_cast<size_t>(committed * 2));
++            publish(std::move(pcm), false);
++        }
+         sample_stage(prefix, "music", uint64_t(seed) + 1, depth, maximum, [&](int32_t id, bool final) {
+             if (id >= music_first_ && id <= music_last_)
+                 codes.push_back(id - music_first_);
+@@ -345,7 +509,16 @@ private:
+             committed = stable_end * 1920;
+             retained.resize(static_cast<size_t>(start * 128));
+             retained.insert(retained.end(), latent.begin(), latent.end());
+-        });
++        }, history);
++        if (!streaming && retained.size() == codes.size() * 128) {
++            std::vector<std::byte> payload(codes.size() * 4 + retained.size() * 4);
++            std::memcpy(payload.data(), codes.data(), codes.size() * 4);
++            std::memcpy(payload.data() + codes.size() * 4, retained.data(), retained.size() * 4);
++            result.output_artifacts.push_back(runtime::make_voice_artifact(
++                runtime::ArtifactKind::Custom, kStateId, std::move(payload),
++                {{"frames", std::to_string(codes.size())}, {"plan", plan},
++                 {"caption", request.text_input->text}, {"lyrics", lyrics}, {"plan_caption", plan_caption}}));
++        }
+         debug::timing_log_scalar("session.wall_ms", debug::elapsed_ms(started));
+         debug::trace_log_scalar("ace_music.audio.frames", codes.size());
+         return result;

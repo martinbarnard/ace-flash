@@ -1,0 +1,10 @@
+/bin/
+/models/*.gguf
+/out/
+/state/
+/engine/src/
+/engine.lock
+/server.log
+/server.pid
+.venv/
+__pycache__/

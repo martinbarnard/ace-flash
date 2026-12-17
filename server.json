@@ -1,0 +1,18 @@
+{
+  "host": "127.0.0.1",
+  "port": 8077,
+  "backend": "cuda",
+  "device": 0,
+  "threads": 8,
+  "lazy_load": true,
+  "models": [
+    {
+      "id": "ace",
+      "family": "ace_music",
+      "path": "models/ace-music-v1-flash-q8_0.gguf",
+      "task": "gen",
+      "mode": "offline"
+    }
+  ],
+  "idle_unload_ms": 300000
+}
