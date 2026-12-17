@@ -1,4 +1,5 @@
 ace-flash
+Copyright 2026 Martin Barnard
 
 engine/continuation.patch modifies audio.cpp (https://github.com/0xShug0/audio.cpp),
 Copyright 2026 ShugoAI LLC, licensed under the Apache License, Version 2.0.
@@ -7,3 +8,5 @@ It changes model_specs/ace_music.json and src/models/ace_music/session.cpp.
 Model weights are not part of this repository. ACE Music v1 Flash is licensed
 under the ACE Music v1 Flash Community License Agreement, Copyright © 2026
 TimeDomain, Inc. All Rights Reserved. See models/LICENSE.
+models/NOTICE comes with the weights; the LICENSE-py3langid file it mentions is at
+https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF

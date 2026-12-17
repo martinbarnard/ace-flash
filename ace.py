@@ -71,7 +71,7 @@ def info(track, as_json):
     print(r["prompt"], "\n")
     if r["sections"]:
         print("sections:", " | ".join(r["sections"]))
-    print(f"seed {r['seed']}, {r['duration']:g} s, {r['steps']} steps, {r['sampler']}, loop depth {r['loop_depth']}")
+    print(f"seed {r['seed']}, {r['duration']:g} s {'added' if 'continued_from' in r else 'requested'}, {r['steps']} steps, {r['sampler']}, loop depth {r['loop_depth']}")
     if "continued_from" in r:
         print(f"continued from {r['continued_from']['title']} at {r['continued_from']['frames'] / acelib.FPS:g} s")
     print("can be continued:", "yes" if acelib.has_state(r) else "no")

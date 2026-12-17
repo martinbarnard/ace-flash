@@ -18,7 +18,7 @@ Developed on Ubuntu 22.04 with an RTX 4070 Ti (12 GB); nothing else has been tes
 
 - 64-bit Linux with glibc 2.35 or newer, and an NVIDIA GPU with its driver
 - CUDA 12.8 toolkit and Docker, to build the engine
-- Python 3.10 or newer, `ffmpeg`, `git`, `curl`
+- Python 3.10 or newer (with `python3-venv` for the MCP server), `ffmpeg`, `git`, `curl`
 - About 10 GB of disk for the weights, engine and build
 
 A 60-second track takes roughly 40 seconds on that GPU. A 240-second track peaked at 11.2 GB of GPU memory.
@@ -54,7 +54,7 @@ If CUDA 12.8 is not in `/usr/local/cuda-12.8`, set `CUDA_HOME` when building.
     ace info out/some-track.mp3                        # prompt, seed, settings and plan
     ace up | status | unload | down                    # control the engine
 
-Tracks go to `out/` unless you pass `-o`. The engine starts when needed, listens only on 127.0.0.1:8077, and frees the
+Tracks go to the `out/` folder of this project unless you pass `-o`. The engine starts when needed, listens only on 127.0.0.1:8077, and frees the
 GPU after 5 idle minutes (`idle_unload_ms` in `server.json`).
 
 MCP tools: `generate`, `generate_batch`, `wait`, `cancel`, `inspect`, `engine`. A track that has started generating

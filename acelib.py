@@ -7,6 +7,7 @@ import base64
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -332,7 +333,7 @@ def synthesize(params, on_start=lambda: None, wait=True):
         version = (health() or {}).get("version", "unknown")
         try:
             result = _call("/v1/tasks/run", body, timeout=3600)
-        except OSError as e:
+        except (OSError, ValueError, http.client.HTTPException) as e:
             raise AceError(f"lost the engine mid-generation ({e}); see {ROOT / 'server.log'}") from None
     if not result.get("audio"):
         raise AceError(f"the engine returned no audio; fields: {sorted(result)}")
@@ -347,10 +348,16 @@ def _model_info():
     return {"file": path.name, "sha256": sums.read_text().split()[0] if sums.is_file() else None}
 
 
+def _names(target):
+    """target, then target-2, target-3..."""
+    yield target
+    for n in range(2, 10000):
+        yield target.with_name(f"{target.stem}-{n}{target.suffix}")
+
+
 def _publish(tmp, target):
-    """Move tmp to target without ever replacing a file; add -2, -3... if taken."""
-    for n in range(1, 10000):
-        path = target if n == 1 else target.with_name(f"{target.stem}-{n}{target.suffix}")
+    """Move tmp to target without ever replacing a file; takes the next free name."""
+    for path in _names(target):
         try:
             os.link(tmp, path)
             return path
@@ -441,13 +448,15 @@ def render(params, fmt="mp3", out_dir=None, name=None, on_start=lambda: None):
     target = target_path(params, fmt, out_dir, name)
     began = time.monotonic()
     wav, version, result = synthesize(params, on_start)
+    target = next((p for p in _names(target) if not p.exists()), target)  # so the title matches the file name
     record = {**params, "title": target.stem, "engine": f"audio.cpp {version}", "model": _model_info(),
               "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "attribution": ATTRIBUTION, "state": save_state(result)}
     if record["state"]:
         record["plan"] = json.loads((STATES / f"{record['state']}.json").read_text())["plan"]
     path = encode(wav, record, fmt, target)
     joined = {"joined_at": params["continued_from"]["frames"] / FPS} if "continued_from" in params else {}
-    return {"path": str(path), **joined, "can_continue": record["state"] is not None, "seed": params["seed"], "format": fmt, "bytes": path.stat().st_size,
+    return {"path": str(path), **joined, "can_continue": record["state"] is not None, "seed": params["seed"],
+            "format": fmt, "bytes": path.stat().st_size,
             "audio_seconds": round((len(wav) - 44) / (48000 * 4), 2), "took_seconds": round(time.monotonic() - began, 1)}
 
 

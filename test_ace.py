@@ -131,5 +131,22 @@ class Continue(unittest.TestCase):
                 acelib.plan(None, continue_from=track)
 
 
+class Render(unittest.TestCase):
+    def test_repeated_names_get_matching_titles(self):
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(
+                acelib, "synthesize", return_value=(tone(), "test", {})), unittest.mock.patch.object(
+                acelib, "save_state", return_value=None):
+            for want in ("x", "x-2", "x-3"):
+                path = pathlib.Path(acelib.render(acelib.plan("p"), "flac", d, "x")["path"])
+                self.assertEqual((path.stem, acelib.read_params(path)["title"]), (want, want))
+
+    def test_broken_engine_reply_is_a_clear_error(self):
+        for error in (ValueError("not JSON"), acelib.http.client.IncompleteRead(b"")):
+            with unittest.mock.patch.multiple(acelib, start=unittest.mock.DEFAULT, health=lambda: None,
+                                              _call=unittest.mock.Mock(side_effect=error)):
+                with self.assertRaises(acelib.AceError):
+                    acelib.synthesize(acelib.plan("p"))
+
+
 if __name__ == "__main__":
     unittest.main()
